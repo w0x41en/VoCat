@@ -3,6 +3,7 @@ package loghub
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -119,5 +120,27 @@ func TestHubClearDropsHistoryAndQueuedEntries(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("subscriber did not remain active after Clear")
+	}
+}
+
+// stageError mirrors vowifi's stage-wrapped error: exported fields holding an
+// interface, which encoding/json renders as {"Stage":"…","Err":{}}.
+type stageError struct {
+	Stage string
+	Err   error
+}
+
+func (err stageError) Error() string { return err.Stage + ": " + err.Err.Error() }
+
+func TestHubKeepsErrorMessagesThroughJSON(t *testing.T) {
+	hub := New(slog.NewTextHandler(io.Discard, nil), 100)
+	slog.New(hub).Warn("VoWiFi operation failed",
+		"error", stageError{Stage: "tunnel_ready", Err: errors.New("ike: EAP-Failure")})
+	encoded, err := json.Marshal(hub.History(1, slog.LevelInfo, "")[0].Fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"error":"tunnel_ready: ike: EAP-Failure"}`; string(encoded) != want {
+		t.Fatalf("encoded fields = %s, want %s", encoded, want)
 	}
 }

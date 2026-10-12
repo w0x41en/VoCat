@@ -2,6 +2,7 @@ package loghub
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"sort"
 	"strings"
@@ -222,7 +223,20 @@ func appendAttribute(fields map[string]any, groups []string, attr slog.Attr) {
 		target[attr.Key] = group
 		return
 	}
-	target[attr.Key] = attr.Value.Any()
+	target[attr.Key] = fieldValue(attr.Value.Any())
+}
+
+// fieldValue keeps an error as its message, as slog's JSON handler does. The
+// entries are JSON-encoded later, and an error whose concrete type is a struct
+// with unexported or interface fields would otherwise encode as "{}" and lose
+// the one thing the line was logged for.
+func fieldValue(value any) any {
+	if err, ok := value.(error); ok {
+		if _, custom := value.(json.Marshaler); !custom {
+			return err.Error()
+		}
+	}
+	return value
 }
 
 func levelName(level slog.Level) string {
