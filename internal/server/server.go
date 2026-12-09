@@ -71,6 +71,7 @@ type Server struct {
 	assets              fs.FS
 	indexHTML           []byte
 	fileServer          http.Handler
+	staticGzip          staticGzipCache
 	logger              *slog.Logger
 	secureCookies       bool
 	maxRequestBodyBytes int64
@@ -513,7 +514,11 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(name, "assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			}
-			s.fileServer.ServeHTTP(w, r)
+			if name == "index.html" {
+				s.fileServer.ServeHTTP(w, r)
+				return
+			}
+			s.serveStaticAsset(w, r, name)
 			return
 		}
 	}
