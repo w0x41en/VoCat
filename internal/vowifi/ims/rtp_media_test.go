@@ -53,3 +53,33 @@ func TestParseAudioSDPRejectsMissingEndpoint(t *testing.T) {
 		t.Fatal("expected unusable SDP error")
 	}
 }
+
+func TestFinalAnswerKeepsEarlyMediaWhen2xxHasNoSDP(t *testing.T) {
+	caller, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer caller.Close()
+	callee, err := newRTPMedia(net.IPv4(127, 0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer callee.Close()
+
+	if err := caller.configureFinalAnswer(nil); err == nil {
+		t.Fatal("bodiless 2xx without an early answer must fail")
+	}
+	// 183 Session Progress carries the answer.
+	if err := caller.configureRemote(callee.answerSDP(net.IPv4(127, 0, 0, 1))); err != nil {
+		t.Fatal(err)
+	}
+	if err := caller.configureFinalAnswer(nil); err != nil {
+		t.Fatalf("bodiless 2xx after early answer: %v", err)
+	}
+	if err := caller.configureFinalAnswer([]byte("\r\n")); err != nil {
+		t.Fatalf("blank 2xx body after early answer: %v", err)
+	}
+	if !caller.ready() {
+		t.Fatal("media lost its early answer")
+	}
+}

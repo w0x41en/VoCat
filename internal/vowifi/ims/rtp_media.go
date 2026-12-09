@@ -1,6 +1,7 @@
 package ims
 
 import (
+	"bytes"
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
@@ -62,6 +63,17 @@ func (media *rtpMedia) Codec() string {
 	media.mu.RLock()
 	defer media.mu.RUnlock()
 	return media.codec
+}
+
+// configureFinalAnswer applies the SDP of a 2xx INVITE response. When the
+// answer already arrived in a 183 Session Progress (Vodafone UK sends the SDP
+// there and a bodiless 200 OK), the early answer stays in force: RFC 3261
+// 13.2.1 makes the first answer final and the 2xx need not repeat it.
+func (media *rtpMedia) configureFinalAnswer(body []byte) error {
+	if len(bytes.TrimSpace(body)) == 0 && media.ready() {
+		return nil
+	}
+	return media.configureRemote(body)
 }
 
 func (media *rtpMedia) ready() bool {
