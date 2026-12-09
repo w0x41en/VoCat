@@ -613,7 +613,11 @@ func (s *Server) handleDevicePath(
 	}
 
 	entry, physicalID, physicalPresent := s.physicalForConfig(config)
-	if config.DeviceType == store.DeviceTypeWiFi410 && native410UnsupportedOperation(tail) {
+	// The 410 has no circuit-switched call path, but a VoWiFi call is IMS
+	// signalling and RTP over the SWu tunnel, which the native backend runs.
+	// Let call operations through once IMS is registered.
+	vowifiCall := len(tail) > 0 && tail[0] == "calls" && s.callTransport(config.ID) == "vowifi"
+	if config.DeviceType == store.DeviceTypeWiFi410 && native410UnsupportedOperation(tail) && !vowifiCall {
 		writeError(w, http.StatusNotImplemented, "device_feature_unsupported", "this feature is not supported by the native OpenStick 410 backend")
 		return true
 	}
