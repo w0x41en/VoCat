@@ -28,7 +28,18 @@ const (
 	childRekeyRetryDelay = 10 * time.Second
 	childRekeyTimeout    = 2 * time.Minute
 	ikeRekeyRetryDelay   = 30 * time.Minute
+	// childRekeyRetryLater is how long a refused CHILD_SA rekey waits before
+	// the next try. The SA in use keeps working; only the ePDG's own
+	// lifetime ends it, and it then rekeys or deletes it itself.
+	childRekeyRetryLater = 10 * time.Minute
 )
+
+// rekeyFatal reports whether a failed rekey leaves the tunnel unusable: the
+// IKE SA stopped answering, or the data plane could not take a new SA pair
+// the peer already switched to. A refusal leaves the SA in use intact.
+func rekeyFatal(err error) bool {
+	return errors.Is(err, errIKERequestTimeout) || errors.Is(err, errChildRekeyInstall)
+}
 
 func rekeyLifetime(configured, fallback time.Duration) time.Duration {
 	switch {
@@ -80,14 +91,20 @@ func (session *Session) startRekeyMonitor(childLifetime, ikeLifetime time.Durati
 				session.publishFailure(err)
 				return
 			case <-childTimerC:
-				if err := session.rekeyWithRetry(stop, session.children.rekey); err != nil {
-					if errors.Is(err, errRekeyStopped) {
-						return
-					}
+				err := session.rekeyWithRetry(stop, session.children.rekey)
+				switch {
+				case err == nil:
+					childTimer.Reset(childLifetime)
+				case errors.Is(err, errRekeyStopped):
+					return
+				case rekeyFatal(err):
 					session.publishFailure(fmt.Errorf("%w: rekey failed: %v", ErrChildSALifetimeExpired, err))
 					return
+				default:
+					// Unlike legacy, dev never tore the tunnel down on a local
+					// timer; a refused rekey must not start doing so.
+					childTimer.Reset(childRekeyRetryLater)
 				}
-				childTimer.Reset(childLifetime)
 			case <-ikeTimerC:
 				err := session.rekeyWithRetry(stop, session.children.rekeyIKE)
 				switch {
@@ -95,7 +112,7 @@ func (session *Session) startRekeyMonitor(childLifetime, ikeLifetime time.Durati
 					ikeTimer.Reset(ikeLifetime)
 				case errors.Is(err, errRekeyStopped):
 					return
-				case errors.Is(err, errIKERequestTimeout):
+				case rekeyFatal(err):
 					// No answer at all means the IKE SA is gone, and the CHILD_SA
 					// can no longer be rekeyed on it either.
 					session.publishFailure(fmt.Errorf("ike: IKE SA rekey failed: %w", err))

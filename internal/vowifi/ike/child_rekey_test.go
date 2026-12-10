@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -531,7 +532,7 @@ func TestChildSARekeyResponderRejectsUnknownAndUnsupportedRequests(t *testing.T)
 func TestSessionLifetimeRekeysInsteadOfReconnecting(t *testing.T) {
 	fixture := newRekeyFixture(t)
 	session := &Session{children: fixture.manager, child: fixture.rekeyer}
-	session.startRekeyMonitor(30 * time.Millisecond, 0)
+	session.startRekeyMonitor(30*time.Millisecond, 0)
 	defer func() {
 		session.stopRekeyMonitor()
 	}()
@@ -562,22 +563,26 @@ func TestSessionLifetimeRekeysInsteadOfReconnecting(t *testing.T) {
 	}
 }
 
-func TestSessionLifetimeReconnectsWhenRekeyFails(t *testing.T) {
+func TestSessionLifetimeKeepsTunnelWhenPeerRefusesRekey(t *testing.T) {
 	fixture := newRekeyFixture(t)
 	session := &Session{children: fixture.manager, child: fixture.rekeyer}
-	session.startRekeyMonitor(10 * time.Millisecond, 0)
-	defer func() {
-		session.stopRekeyMonitor()
-	}()
+	session.startRekeyMonitor(10*time.Millisecond, 0)
+	defer session.stopRekeyMonitor()
 	header, _ := fixture.readRequest(t)
 	fixture.respond(t, header, []payload{makeNotify(notifyTSUnacceptable, nil)})
 	select {
 	case err := <-session.failures:
-		if !errors.Is(err, ErrChildSALifetimeExpired) {
-			t.Fatalf("failure = %v, want ErrChildSALifetimeExpired", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("a failed rekey did not fall back to reconnecting")
+		t.Fatalf("a refused rekey tore the tunnel down: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestRekeyFatalOnlyForSilenceOrInstallFailure(t *testing.T) {
+	if !rekeyFatal(fmt.Errorf("x: %w", errIKERequestTimeout)) || !rekeyFatal(fmt.Errorf("%w: boom", errChildRekeyInstall)) {
+		t.Fatal("silence or install failure is not fatal")
+	}
+	if rekeyFatal(errors.New("ike: peer refused the CHILD_SA rekey with TS_UNACCEPTABLE")) {
+		t.Fatal("a refusal is fatal")
 	}
 }
 

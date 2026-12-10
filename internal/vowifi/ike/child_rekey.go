@@ -24,6 +24,9 @@ var (
 	// errChildRekeyTemporary is the peer asking to retry later (RFC 7296
 	// Section 2.25), typically because it is rekeying the same SA itself.
 	errChildRekeyTemporary = errors.New("ike: peer answered the CHILD_SA rekey with TEMPORARY_FAILURE")
+	// errChildRekeyInstall means the data plane could not take the new SA
+	// pair after the peer agreed to it; the tunnel state is then unknown.
+	errChildRekeyInstall = errors.New("ike: install rekeyed CHILD_SA")
 )
 
 // childSAManager keeps the CHILD_SA of one IKE SA alive by rekeying it with
@@ -95,7 +98,7 @@ func (manager *childSAManager) rekeyChild(ctx context.Context, oldInbound, oldOu
 		return err
 	}
 	if err := manager.handle.RekeyChildSA(result.keys); err != nil {
-		return fmt.Errorf("ike: install rekeyed CHILD_SA: %w", err)
+		return fmt.Errorf("%w: %w", errChildRekeyInstall, err)
 	}
 	manager.mu.Lock()
 	manager.retiring[oldInbound] = oldOutbound
