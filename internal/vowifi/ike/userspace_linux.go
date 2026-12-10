@@ -113,6 +113,14 @@ func (installer linuxUserspaceInstaller) Install(
 	if _, err := exec.LookPath(command); err != nil {
 		return nil, errors.New("Linux iproute2 is required to configure the user-space CHILD_SA")
 	}
+	// Only rules whose source is no longer assigned and whose table holds
+	// nothing but our fail-closed default are removed, so an active tunnel or
+	// an unrelated policy route is never touched. A failed reconciliation is
+	// logged, not fatal: the slot check below still refuses a real collision.
+	if err := cleanupOrphanedUserspaceRouting(ctx, command); err != nil && config.Logger != nil {
+		config.Logger.Warn("orphaned VoWiFi policy routing could not be reconciled",
+			"category", "vowifi", "event", "userspace_orphan_cleanup_failed", "error", err)
+	}
 	tunnel, err := newESPTunnel(config, nil)
 	if err != nil {
 		return nil, err
