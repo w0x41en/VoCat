@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // NativeQMIController is implemented by device.Manager. It exposes only the
@@ -108,15 +109,38 @@ func (adapter *NativeQMIAdapter) binding(identity SIMIdentity) (nativeQMIBinding
 	return binding, nil
 }
 
+// nativeQMIIMSIRotationPoll is how often verify re-reads EF_IMSI while a
+// multi-IMSI card is outside the session's IMSI.
+var nativeQMIIMSIRotationPoll = 5 * time.Second
+
+// verify confirms the card still holds the bound subscription before an AKA
+// run. The ICCID is the subscriber identity: a different ICCID fails at once.
+// A multi-IMSI card (DITO's applet alternates EF_IMSI between 515-66 and a
+// roaming IMSI every ~90 s on one ICCID) answers AUTHENTICATE for whichever
+// IMSI is active, so a changed IMSI on the same ICCID is waited out until the
+// card returns to the session's IMSI or ctx ends. Ported from dev-legacy
+// f9d0b4a/e57386c.
 func (adapter *NativeQMIAdapter) verify(ctx context.Context, binding nativeQMIBinding) error {
-	iccid, imsi, _, _, _, err := adapter.controller.ReadNativeQMIIdentity(ctx, binding.deviceID)
-	if err != nil {
-		return err
+	for {
+		iccid, imsi, _, _, _, err := adapter.controller.ReadNativeQMIIdentity(ctx, binding.deviceID)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(iccid) != binding.iccid {
+			return ErrEC20IdentityChanged
+		}
+		if strings.TrimSpace(imsi) == binding.imsi {
+			return nil
+		}
+		timer := time.NewTimer(nativeQMIIMSIRotationPoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("%w: IMSI did not return to the session IMSI on ICCID %s: %v",
+				ErrEC20IdentityChanged, binding.iccid, ctx.Err())
+		case <-timer.C:
+		}
 	}
-	if strings.TrimSpace(iccid) != binding.iccid || strings.TrimSpace(imsi) != binding.imsi {
-		return ErrEC20IdentityChanged
-	}
-	return nil
 }
 
 func (adapter *NativeQMIAdapter) CheckReady(ctx context.Context, identity SIMIdentity) (AKAEvidence, error) {
