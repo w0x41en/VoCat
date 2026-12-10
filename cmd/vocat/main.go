@@ -424,6 +424,11 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 		return fmt.Errorf("load configuration: %w", err)
 	}
 	carrierProfileDir := filepath.Join(filepath.Dir(cfg.DatabasePath), "carrier-profiles.d")
+	// Call recordings live next to the database, one directory per device.
+	recordingsDir := filepath.Join(filepath.Dir(cfg.DatabasePath), "recordings")
+	if absolute, absErr := filepath.Abs(recordingsDir); absErr == nil {
+		recordingsDir = absolute
+	}
 	if err := vowifi.LoadCarrierProfileDirectory(carrierProfileDir); err != nil {
 		return fmt.Errorf("load installed carrier profiles: %w", err)
 	}
@@ -567,6 +572,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 			}
 			return nil
 		},
+		recordingsDir,
 	)
 	if err != nil {
 		return fmt.Errorf("configure VoWiFi runtime: %w", err)
@@ -633,6 +639,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	}
 
 	handler, err := server.New(server.Options{
+		RecordingDir:        recordingsDir,
 		Store:               database,
 		Auth:                authService,
 		Devices:             deviceManager,
@@ -963,6 +970,7 @@ func configureVoWiFiRuntime(
 	deviceManager *device.Manager,
 	cardReaders *pcsc.Service,
 	onIncomingCall func(context.Context, ims.ReceivedCall) error,
+	recordingsDir string,
 ) (*vowifiruntime.Manager, error) {
 	mapper := integration.ATMapper{
 		Store:   database,
@@ -1038,7 +1046,7 @@ func configureVoWiFiRuntime(
 				}
 				return deviceManager.Get(physicalID)
 			}, ec20Adapter, zxicAdapter, pcscAdapter, nativeQMIAdapter)
-			return newVoWiFiOrchestrator(factoryContext, deviceConfig, database, adapter, logger, onIncomingCall)
+			return newVoWiFiOrchestrator(factoryContext, deviceConfig, database, adapter, logger, onIncomingCall, recordingsDir)
 		},
 	})
 
@@ -1233,6 +1241,7 @@ func newVoWiFiOrchestrator(
 	adapter vowifiDeviceAdapter,
 	logger *slog.Logger,
 	onIncomingCall func(context.Context, ims.ReceivedCall) error,
+	recordingsDir string,
 ) (*vowifi.Orchestrator, error) {
 	// The ePDG tunnel is an IMS service: request the dedicated IMS APN and never
 	// the cellular data APN cached on the device or card policy.
@@ -1248,6 +1257,7 @@ func newVoWiFiOrchestrator(
 	if err != nil {
 		return nil, fmt.Errorf("device %q IKE provider: %w", deviceConfig.ID, err)
 	}
+	callPrefs := loadCallPreferences(ctx, database)
 	imsProvider, err := ims.NewProvider(adapter, ims.Config{
 		Logger: vowifiLogger,
 		// Carrier-specific transport and SMSC defaults live in the shared data
@@ -1257,6 +1267,11 @@ func newVoWiFiOrchestrator(
 		Transport:             "tcp",
 		AutoTransportFallback: true,
 		OnIncomingCall:        onIncomingCall,
+		// Call preferences are read when the orchestrator is built; changing
+		// them reconnects VoWiFi so they apply.
+		AutoAnswer:   callPrefs.AutoAnswer,
+		RecordCalls:  callPrefs.RecordingEnabled,
+		RecordingDir: filepath.Join(recordingsDir, deviceConfig.ID),
 		OnSMS: func(ctx context.Context, message ims.ReceivedSMS) error {
 			localPhone, _ := database.PhoneNumberForICCID(ctx, message.ICCID)
 			modemIMEI := firstNonEmpty(message.ModemIMEI, deviceConfig.ModemIMEI)
@@ -1984,4 +1999,26 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+type callPreferences struct {
+	AutoAnswer       bool `json:"auto_answer"`
+	RecordingEnabled bool `json:"recording_enabled"`
+}
+
+// loadCallPreferences reads the app-wide call settings (GET/PUT
+// /api/settings/calls). Ported from dev-legacy 5e94ab4.
+func loadCallPreferences(ctx context.Context, database *store.Store) callPreferences {
+	if database == nil {
+		return callPreferences{}
+	}
+	setting, err := database.AppSetting(ctx, "calls.preferences")
+	if err != nil {
+		return callPreferences{}
+	}
+	var preferences callPreferences
+	if json.Unmarshal(setting.Value, &preferences) != nil {
+		return callPreferences{}
+	}
+	return preferences
 }

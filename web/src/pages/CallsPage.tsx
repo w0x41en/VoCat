@@ -23,6 +23,7 @@ import {
   sendDtmf,
   type VoWiFiCall,
 } from "../components/calls/callApi";
+import { CallRecordingsPanel } from "../components/calls/CallRecordingsPanel";
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "#"];
 
@@ -260,6 +261,12 @@ export default function CallsPage() {
         </section>
         <aside className="ui-surface rounded-2xl p-5"><div className="mb-4 text-sm font-semibold">{t("当前线路")}</div><div className="space-y-3 text-sm"><div className="flex justify-between gap-3"><span className="text-gray-400">{t("设备")}</span><span className="truncate font-medium">{selectedDevice?.name || "—"}</span></div><div className="flex justify-between gap-3"><span className="text-gray-400">{t("号码")}</span><span className="font-mono">{selectedDevice?.vowifiRuntime?.localPhone || selectedDevice?.modem?.phoneNumber || "—"}</span></div><div className="flex justify-between gap-3"><span className="text-gray-400">{t("承载")}</span><span className="font-medium text-sky-500">{transport || "—"}</span></div><div className="flex justify-between gap-3"><span className="text-gray-400">{t("状态")}</span><span>{isReady ? t("可拨打") : t("不可用")}</span></div></div><div className="mt-6 rounded-xl bg-sky-50 p-3 text-xs leading-5 text-sky-800 dark:bg-sky-400/10 dark:text-sky-200">{t("网页端不能绕过运营商的 VoWiFi 开通和 IMS 注册；只有 IMS 已就绪时才会发起通话。紧急呼叫请使用运营商原生电话设备。")}</div></aside>
       </div>
+      {deviceId && (
+        <CallRecordingsPanel
+          deviceId={deviceId}
+          refreshKey={calls.filter((call) => ["ended", "failed"].includes(call.state)).length}
+        />
+      )}
     </div>
   );
 }

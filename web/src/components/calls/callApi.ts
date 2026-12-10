@@ -55,3 +55,42 @@ export function callMediaUrl(deviceId: string, callId: string) {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${window.location.host}/api/devices/${qs(deviceId)}/calls/media?call_id=${qs(callId)}`;
 }
+
+export interface CallSettings {
+  autoAnswer: boolean;
+  recordingEnabled: boolean;
+  reconnectRequested?: number;
+}
+
+export interface CallRecording {
+  file: string;
+  kind: "mix" | "stems" | "legacy" | string;
+  size: number;
+  modifiedAt: string;
+  url: string;
+}
+
+export function getCallSettings(): Promise<CallSettings> {
+  return api<CallSettings>("/settings/calls");
+}
+
+export function updateCallSettings(settings: Partial<CallSettings>): Promise<CallSettings> {
+  return api<CallSettings>("/settings/calls", {
+    method: "PUT",
+    body: { autoAnswer: settings.autoAnswer, recordingEnabled: settings.recordingEnabled },
+  });
+}
+
+export function listCallRecordings(deviceId: string): Promise<CallRecording[]> {
+  return api<{ recordings?: CallRecording[] }>(`/devices/${qs(deviceId)}/calls/recordings`).then(
+    (result) => result.recordings || [],
+  );
+}
+
+export function deleteCallRecording(deviceId: string, file?: string): Promise<{ deleted?: number }> {
+  return api(`/devices/${qs(deviceId)}/calls/recordings${file ? `/${qs(file)}` : ""}`, { method: "DELETE" });
+}
+
+export function callRecordingUrl(deviceId: string, file: string, download = false) {
+  return `/api/devices/${qs(deviceId)}/calls/recordings/${qs(file)}${download ? "?download=1" : ""}`;
+}

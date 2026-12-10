@@ -64,6 +64,27 @@ type rtpMedia struct {
 	dtmf     chan byte
 	closed   chan struct{}
 	close    sync.Once
+
+	recorderMu sync.Mutex
+	recorder   *callRecorder
+}
+
+// setRecorder attaches a call recorder; both directions are captured as PCM.
+func (media *rtpMedia) setRecorder(recorder *callRecorder) {
+	media.recorderMu.Lock()
+	media.recorder = recorder
+	media.recorderMu.Unlock()
+}
+
+func (media *rtpMedia) currentRecorder() *callRecorder {
+	media.recorderMu.Lock()
+	defer media.recorderMu.Unlock()
+	return media.recorder
+}
+
+func (media *rtpMedia) recordingReady() bool {
+	recorder := media.currentRecorder()
+	return recorder != nil && recorder.Ready()
 }
 
 func newRTPMedia(local net.IP) (*rtpMedia, error) {
@@ -661,6 +682,7 @@ func (media *rtpMedia) WritePCM(samples []int16) error {
 	if direction == "recvonly" || direction == "inactive" {
 		return errors.New("ims: remote SDP placed the local media sender on hold")
 	}
+	media.currentRecorder().WriteLocal(samples)
 	media.writeMu.Lock()
 	defer media.writeMu.Unlock()
 	media.pending = append(media.pending, samples...)
@@ -955,6 +977,7 @@ func (media *rtpMedia) receive() {
 				}
 			}
 		}
+		media.currentRecorder().WriteRemote(samples)
 		select {
 		case media.downlink <- samples:
 		default:
@@ -1191,12 +1214,14 @@ func validateRTCPSDES(packet []byte, count int) (bool, error) {
 }
 
 func (media *rtpMedia) Close() error {
+	var recorderErr error
 	media.close.Do(func() {
 		close(media.closed)
 		_ = media.conn.Close()
 		_ = media.rtcpConn.Close()
+		recorderErr = media.currentRecorder().Close()
 	})
-	return nil
+	return recorderErr
 }
 
 func linearToMuLaw(sample int16) byte {

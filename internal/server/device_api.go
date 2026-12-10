@@ -613,6 +613,16 @@ func (s *Server) handleDevicePath(
 	}
 
 	entry, physicalID, physicalPresent := s.physicalForConfig(config)
+	if len(tail) >= 2 && tail[0] == "calls" && tail[1] == "recordings" {
+		filename := ""
+		if len(tail) == 3 {
+			filename = tail[2]
+		} else if len(tail) > 3 {
+			writeError(w, http.StatusBadRequest, "invalid_recording", "recording path is invalid")
+			return true
+		}
+		return s.handleCallRecordings(w, r, config, filename)
+	}
 	// The 410 has no circuit-switched call path, but a VoWiFi call is IMS
 	// signalling and RTP over the SWu tunnel, which the native backend runs.
 	// Let call operations through once IMS is registered.

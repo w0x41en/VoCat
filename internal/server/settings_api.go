@@ -90,6 +90,9 @@ func (s *Server) routeSettingsAPI(
 ) bool {
 	cleanPath = strings.Trim(cleanPath, "/")
 	switch cleanPath {
+	case "settings/calls":
+		s.handleCallSettings(w, r)
+		return true
 	case "settings/notifications":
 		s.handleNotificationSettings(w, r)
 		return true

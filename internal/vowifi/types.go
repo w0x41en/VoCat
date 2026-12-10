@@ -479,6 +479,13 @@ type Call struct {
 	MediaReady bool       `json:"media_ready,omitempty"`
 	Codec      string     `json:"codec,omitempty"`
 	EndedAt    *time.Time `json:"ended_at,omitempty"`
+	Recording  bool       `json:"recording,omitempty"`
+	// RecordingFile is the mixed playback recording. RecordingStemsFile is the
+	// source stereo file with remote audio on the left and local audio on the
+	// right, allowing either participant to be extracted independently.
+	RecordingFile      string `json:"recording_file,omitempty"`
+	RecordingStemsFile string `json:"recording_stems_file,omitempty"`
+	RecordingReady     bool   `json:"recording_ready,omitempty"`
 }
 
 // CallController is an optional capability of an IMS session. Media remains a

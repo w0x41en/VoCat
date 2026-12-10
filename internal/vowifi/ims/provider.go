@@ -81,6 +81,14 @@ type Config struct {
 	OnUSSD func(context.Context, ReceivedUSSD) error
 	// OnIncomingCall is invoked when an incoming voice call (INVITE) is received over IMS.
 	OnIncomingCall func(context.Context, ReceivedCall) error
+	// AutoAnswer accepts incoming INVITEs once the provisional exchange (and
+	// PRACK, when reliable) has completed.
+	AutoAnswer bool
+	// RecordCalls stores server-side WAV recordings for every call in
+	// RecordingDir (absolute, per device): a mixed playback file and a split
+	// stereo file with remote audio left and local audio right.
+	RecordCalls  bool
+	RecordingDir string
 	// Logger receives structured IMS runtime diagnostics. Inbound SMS logs do
 	// not include message text or raw protocol payloads.
 	Logger *slog.Logger

@@ -5,6 +5,21 @@
  * 富文本片段（嵌套链接/代码块的说明框）不走字典，在组件里按语言分支渲染。
  */
 export const EN_DICT: Record<string, string> = {
+  "混音": "Mixed",
+  "分轨（左对方 / 右本机）": "Split (left: remote / right: local)",
+  "录音": "Recording",
+  "已保存，VoWiFi 正在重连以生效": "Saved; VoWiFi is reconnecting to apply it",
+  "已保存": "Saved",
+  "删除录音 {file}？": "Delete recording {file}?",
+  "删除该设备的全部通话录音？": "Delete all call recordings of this device?",
+  "删除录音": "Delete recording",
+  "通话录音": "Call recordings",
+  "自动接听": "Auto-answer",
+  "自动录音": "Record calls",
+  "清空": "Clear",
+  "暂无通话录音": "No call recordings",
+  "下载": "Download",
+  "删除": "Delete",
   "不是通过 VoCat 下载的 Profile；卡本身不报告单个 Profile 的大小": "Not downloaded through VoCat; the card does not report per-profile size",
   "大小未知": "Size unknown",
   "安装时卡上剩余空间的减少量": "Drop in the card's free space during install",

@@ -36,6 +36,8 @@ const (
 )
 
 type Options struct {
+	// RecordingDir holds per-device call recording directories.
+	RecordingDir        string
 	Store               *store.Store
 	Auth                *auth.Service
 	Devices             DeviceController
@@ -92,6 +94,7 @@ type Server struct {
 	updateMu            sync.Mutex
 	updateApplying      bool
 	https               *httpsmode.Manager
+	recordingDir        string
 	mcp                 *MCPHandlers
 	netTraffic          *liveNetTracker
 	hostStats           *hostStatsSampler
@@ -170,6 +173,7 @@ func New(options Options) (*Server, error) {
 		updateRepository:    strings.TrimSpace(options.UpdateRepository),
 		updateToken:         strings.TrimSpace(options.UpdateToken),
 		https:               options.HTTPS,
+		recordingDir:        strings.TrimSpace(options.RecordingDir),
 		mcp:                 options.MCP,
 		netTraffic:          newLiveNetTracker(),
 		hostStats:           newHostStatsSampler(),

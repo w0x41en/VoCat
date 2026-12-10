@@ -168,7 +168,7 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
 	session.transactions[key] = responses
 	session.transactionsMu.Unlock()
 	call := &imsCall{
-		public: vowifi.Call{ID: callID, Number: number, Direction: "outgoing", State: "dialing", StartedAt: time.Now().UTC()},
+		public: session.recordedCall(vowifi.Call{ID: callID, Number: number, Direction: "outgoing", State: "dialing", StartedAt: time.Now().UTC()}, media),
 		callID: callID, target: target, inviteTarget: target, from: from, to: to, branch: branch, cseq: cseq, responses: responses,
 		routes: routes, media: media, pracked: make(map[string]bool),
 	}
@@ -467,7 +467,7 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 			}
 		}
 		call := &imsCall{
-			public: vowifi.Call{ID: callID, Number: number, Direction: "incoming", State: "ringing", StartedAt: time.Now().UTC()},
+			public: session.recordedCall(vowifi.Call{ID: callID, Number: number, Direction: "incoming", State: "ringing", StartedAt: time.Now().UTC()}, media),
 			callID: callID, target: target, inviteTarget: request.URI, from: request.value("To") + ";tag=" + session.fromTag,
 			to: request.value("From"), invite: request, respond: respond, routes: request.values("Record-Route"), media: media,
 			pracked: make(map[string]bool), inviteCSeq: inviteCSeq,
@@ -507,6 +507,7 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 			}()
 		}
 		session.sendIncomingProvisional(call, request, respond)
+		session.scheduleAutoAnswer(callID)
 		return true
 	case "PRACK":
 		return session.handleIncomingPRACK(request, respond)
@@ -1122,11 +1123,77 @@ func (session *Session) finishCall(id, state string, code int, reason string) {
 	}
 	session.callMu.Unlock()
 	if media != nil {
-		_ = media.Close()
+		if err := media.Close(); err != nil {
+			session.logCallByID("ims_call_recording_failed", id, "error", safeSIPDiagnostic(err.Error()))
+		}
+		if media.recordingReady() {
+			session.callMu.Lock()
+			if call := session.calls[id]; call != nil {
+				call.public.RecordingReady = true
+			}
+			session.callMu.Unlock()
+		}
 	}
 	if release != nil {
 		release()
 	}
+	session.logCallByID("ims_call_ended", id, "final_state", state, "reason", safeSIPDiagnostic(reason))
+}
+
+// recordedCall attaches a recorder to the call's media when recording is on.
+// A recorder that cannot be created leaves the call unrecorded, not failed.
+// Ported from dev-legacy 91703dc/ae599c4.
+func (session *Session) recordedCall(call vowifi.Call, media *rtpMedia) vowifi.Call {
+	if session.provider == nil || !session.provider.config.RecordCalls || media == nil {
+		return call
+	}
+	recorder, err := newCallRecorder(session.provider.config.RecordingDir, call.ID, call.Number, call.StartedAt)
+	if err != nil {
+		if logger := session.imsLogger(); logger != nil {
+			logger.Warn("IMS call recording unavailable", "category", "call",
+				"device_id", session.request.DeviceID, "error", err.Error())
+		}
+		return call
+	}
+	if recorder == nil {
+		return call
+	}
+	media.setRecorder(recorder)
+	call.Recording = true
+	call.RecordingFile = recorder.Name()
+	call.RecordingStemsFile = recorder.StemsName()
+	return call
+}
+
+// autoAnswerDelay leaves the caller a moment of ringback before answering.
+const autoAnswerDelay = 2 * time.Second
+
+// scheduleAutoAnswer answers an incoming call when AutoAnswer is on.
+// AnswerCall itself waits for a pending PRACK. Ported from dev-legacy 839ae8b.
+func (session *Session) scheduleAutoAnswer(id string) {
+	if session.provider == nil || !session.provider.config.AutoAnswer {
+		return
+	}
+	go func() {
+		timer := time.NewTimer(autoAnswerDelay)
+		defer timer.Stop()
+		var sessionDone <-chan struct{}
+		if session.refreshContext != nil {
+			sessionDone = session.refreshContext.Done()
+		}
+		select {
+		case <-timer.C:
+		case <-sessionDone:
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := session.AnswerCall(ctx, id); err != nil {
+			session.logCallByID("ims_call_auto_answer_failed", id, "error", safeSIPDiagnostic(err.Error()))
+			return
+		}
+		session.logCallByID("ims_call_auto_answered", id)
+	}()
 }
 
 // startCallMedia makes negotiated RTP usable: it routes the SDP media peer
