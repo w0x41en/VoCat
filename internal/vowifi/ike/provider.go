@@ -1077,6 +1077,22 @@ type Session struct {
 	closed    bool
 }
 
+// AllowMediaPeer forwards to the Child SA data plane when it can route an
+// extra RTP endpoint; other data planes keep their existing routing.
+func (session *Session) AllowMediaPeer(ctx context.Context, peer net.IP) (func(), error) {
+	session.mu.Lock()
+	child, closed := session.child, session.closed
+	session.mu.Unlock()
+	if closed || child == nil {
+		return func() {}, nil
+	}
+	router, ok := child.(vowifi.TunnelPeerRouter)
+	if !ok {
+		return func() {}, nil
+	}
+	return router.AllowMediaPeer(ctx, peer)
+}
+
 func (session *Session) Evidence() vowifi.TunnelEvidence {
 	session.mu.Lock()
 	defer session.mu.Unlock()

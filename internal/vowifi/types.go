@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"time"
 )
@@ -397,6 +398,13 @@ type TunnelProvider interface {
 type TunnelSession interface {
 	Evidence() TunnelEvidence
 	Close(context.Context) error
+}
+
+// TunnelPeerRouter is an optional TunnelSession capability that routes one
+// negotiated IMS RTP endpoint, which commonly differs from the P-CSCF, through
+// the tunnel for the life of a call. The returned function releases it.
+type TunnelPeerRouter interface {
+	AllowMediaPeer(context.Context, net.IP) (func(), error)
 }
 
 // RuntimeFailureNotifier is an optional long-lived session capability. A

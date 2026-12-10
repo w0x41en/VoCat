@@ -44,6 +44,10 @@ type imsCall struct {
 	pracked        map[string]bool
 	sessionExpires int
 	sessionCancel  context.CancelFunc
+
+	// mediaRoute is the peer whose tunnel route mediaRelease holds.
+	mediaRoute   string
+	mediaRelease func()
 }
 
 func (session *Session) Calls() []vowifi.Call {
@@ -202,6 +206,7 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) 
 				session.updateCallDialogFromResponse(call, response)
 				if len(response.Body) > 0 {
 					if mediaErr := call.media.configureRemote(response.Body); mediaErr == nil {
+						session.startCallMedia(call)
 						session.setCallMediaReady(call.callID)
 						session.setCallState(call.callID, "early_media")
 					}
@@ -226,6 +231,7 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) 
 					}()
 					return
 				}
+				session.startCallMedia(call)
 				session.setCallMediaReady(call.callID)
 				session.setCallState(call.callID, "active")
 				session.startSessionTimer(call, response.value("Session-Expires"))
@@ -282,6 +288,7 @@ func (session *Session) AnswerCall(_ context.Context, id string) (vowifi.Call, e
 	session.setCallState(id, "active")
 	session.startSessionTimer(call, request.value("Session-Expires"))
 	if call.media.ready() {
+		session.startCallMedia(call)
 		session.setCallMediaReady(id)
 	}
 	session.callMu.Lock()
@@ -430,6 +437,7 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 			if err := call.media.configureRemote(request.Body); err != nil {
 				session.finishCall(callID, "failed", 0, err.Error())
 			} else {
+				session.startCallMedia(call)
 				session.setCallMediaReady(callID)
 			}
 		}
@@ -612,6 +620,7 @@ func (session *Session) handleDialogOffer(request *sipRequest, respond func([]by
 			return true
 		}
 		body = call.media.answerSDP(session.localMediaIP())
+		session.startCallMedia(call)
 		session.setCallMediaReady(call.callID)
 	}
 	extraHeaders := []string(nil)
@@ -925,9 +934,11 @@ func (session *Session) CallMedia(_ context.Context, id string) (vowifi.CallMedi
 func (session *Session) finishCall(id, state string, code int, reason string) {
 	now := time.Now().UTC()
 	var media *rtpMedia
+	var release func()
 	session.callMu.Lock()
 	if call := session.calls[id]; call != nil {
 		media = call.media
+		release, call.mediaRelease, call.mediaRoute = call.mediaRelease, nil, ""
 		call.public.State = state
 		if code != 0 {
 			call.public.SIPCode = code
@@ -945,6 +956,73 @@ func (session *Session) finishCall(id, state string, code int, reason string) {
 	if media != nil {
 		_ = media.Close()
 	}
+	if release != nil {
+		release()
+	}
+}
+
+// startCallMedia makes negotiated RTP usable: it routes the SDP media peer
+// through the tunnel (IMS media gateways rarely share the P-CSCF address the
+// tunnel already routes) and then starts the uplink keepalive, whose first
+// silent frame latches the gateway's symmetric RTP. A re-negotiation that
+// moves the media peer swaps the route.
+func (session *Session) startCallMedia(call *imsCall) {
+	if call == nil || call.media == nil {
+		return
+	}
+	peer := call.media.remoteIP()
+	if peer == nil {
+		return
+	}
+	router, _ := session.request.Tunnel.(vowifi.TunnelPeerRouter)
+	session.callMu.Lock()
+	ended := call.public.EndedAt != nil
+	routed := call.mediaRoute == peer.String()
+	session.callMu.Unlock()
+	if ended {
+		return
+	}
+	if router != nil && !routed {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		release, err := router.AllowMediaPeer(ctx, peer)
+		cancel()
+		if err != nil {
+			session.logCallMedia(call, "IMS call media route failed", peer, err)
+		} else {
+			session.callMu.Lock()
+			if call.public.EndedAt != nil {
+				session.callMu.Unlock()
+				release()
+				return
+			}
+			previous := call.mediaRelease
+			call.mediaRelease, call.mediaRoute = release, peer.String()
+			session.callMu.Unlock()
+			if previous != nil {
+				previous()
+			}
+			session.logCallMedia(call, "IMS call media routed", peer, nil)
+		}
+	}
+	call.media.ensureKeepalive()
+}
+
+func (session *Session) logCallMedia(call *imsCall, message string, peer net.IP, err error) {
+	if session.provider == nil || session.provider.config.Logger == nil {
+		return
+	}
+	attributes := []any{
+		"category", "call",
+		"device_id", session.request.DeviceID,
+		"call_id", call.callID,
+		"media_ip", peer.String(),
+		"codec", call.media.Codec(),
+	}
+	if err != nil {
+		session.provider.config.Logger.Warn(message, append(attributes, "error", safeSIPDiagnostic(err.Error()))...)
+		return
+	}
+	session.provider.config.Logger.Info(message, attributes...)
 }
 
 func validCallNumber(value string) bool {

@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"vocat/internal/vowifi"
 )
 
 const (
@@ -66,6 +68,16 @@ type linuxUserspaceHandle struct {
 	failures      chan error
 	cleanup       []ipCleanupCommand
 	firewallRules []openWrtFirewallRule
+
+	mediaMu    sync.Mutex
+	mediaPeers map[string]*mediaPeerRoute
+}
+
+// mediaPeerRoute is a host route for one negotiated RTP endpoint, shared by
+// every call that uses the same media gateway address.
+type mediaPeerRoute struct {
+	users  int
+	remove []string
 }
 
 type ipCleanupCommand struct {
@@ -881,10 +893,118 @@ func (handle *linuxUserspaceHandle) cleanupNetwork(ctx context.Context) error {
 		}
 	}
 	handle.cleanup = nil
+	handle.mediaMu.Lock()
+	for key, route := range handle.mediaPeers {
+		command := exec.CommandContext(ctx, handle.ipCommand, route.remove...)
+		if output, err := command.CombinedOutput(); err != nil {
+			message := strings.TrimSpace(string(output))
+			if message == "" {
+				message = err.Error()
+			}
+			errs = append(errs, fmt.Errorf("ike: remove IMS media peer route: %s", message))
+		}
+		delete(handle.mediaPeers, key)
+	}
+	handle.mediaMu.Unlock()
 	return errors.Join(errs...)
+}
+
+// AllowMediaPeer routes one negotiated RTP endpoint through the tunnel. The
+// per-SA table only holds P-CSCF host routes in front of a fail-closed
+// unreachable default, and IMS networks almost always answer SDP with a media
+// gateway address that is not the P-CSCF, so RTP from the inner address would
+// otherwise be refused locally. The peer must lie inside the responder traffic
+// selectors; the returned release removes the route when its last call ends.
+func (handle *linuxUserspaceHandle) AllowMediaPeer(ctx context.Context, peer net.IP) (func(), error) {
+	noop := func() {}
+	if peer == nil || peer.IsUnspecified() || peer.IsMulticast() || peer.IsLoopback() {
+		return noop, errors.New("ike: invalid media peer address")
+	}
+	if !ipAllowedBySelectors(peer, handle.config.ResponderSelectors) {
+		return noop, fmt.Errorf("ike: media peer %s is outside responder traffic selectors", peer)
+	}
+	for _, pcscf := range handle.config.PCSCF {
+		if pcscf != nil && pcscf.Equal(peer) {
+			return noop, nil // already routed for SIP
+		}
+	}
+	family, local, bits := "-6", handle.config.InnerLocalIPv6, 128
+	if v4 := peer.To4(); v4 != nil {
+		peer, family, local, bits = v4, "-4", handle.config.InnerLocalIPv4, 32
+	}
+	if local == nil || local.IsUnspecified() {
+		return noop, fmt.Errorf("ike: tunnel has no inner address of the media peer %s family", peer)
+	}
+	handle.mu.Lock()
+	closed := handle.closed
+	handle.mu.Unlock()
+	if closed {
+		return noop, errors.New("ike: tunnel is closed")
+	}
+	table, _ := userspaceRoutingIdentifiers(handle.config.InboundSPI)
+	tableValue := strconv.FormatUint(uint64(table), 10)
+	hostPrefix := fmt.Sprintf("%s/%d", peer.String(), bits)
+	key := family + " " + hostPrefix
+
+	handle.mediaMu.Lock()
+	defer handle.mediaMu.Unlock()
+	if handle.mediaPeers == nil {
+		handle.mediaPeers = make(map[string]*mediaPeerRoute)
+	}
+	route := handle.mediaPeers[key]
+	if route == nil {
+		arguments := []string{
+			family, "route", "replace",
+			"table", tableValue,
+			hostPrefix,
+			"dev", handle.config.Name,
+			"src", local.String(),
+		}
+		if handle.config.MTUCompatibility {
+			routeMTU := userspaceTunnelCompatIPv4MTU
+			if family == "-6" {
+				routeMTU = userspaceTunnelCompatIPv6MTU
+			}
+			arguments = append(arguments,
+				"mtu", strconv.Itoa(routeMTU),
+				"advmss", strconv.Itoa(userspaceTunnelCompatAdvMSS),
+			)
+		}
+		if err := handle.run(ctx, "install IMS media peer route", arguments...); err != nil {
+			return noop, err
+		}
+		route = &mediaPeerRoute{remove: []string{
+			family, "route", "delete",
+			"table", tableValue,
+			hostPrefix,
+			"dev", handle.config.Name,
+		}}
+		handle.mediaPeers[key] = route
+	}
+	route.users++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			handle.mediaMu.Lock()
+			defer handle.mediaMu.Unlock()
+			current := handle.mediaPeers[key]
+			if current != route {
+				return // the tunnel already removed it on close
+			}
+			current.users--
+			if current.users > 0 {
+				return
+			}
+			delete(handle.mediaPeers, key)
+			cleanupContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = handle.run(cleanupContext, "remove IMS media peer route", current.remove...)
+		})
+	}, nil
 }
 
 var _ ChildSAInstaller = linuxUserspaceInstaller{}
 var _ ChildSAHandle = (*linuxUserspaceHandle)(nil)
 var _ DataplaneEvidence = (*linuxUserspaceHandle)(nil)
 var _ DataplaneFailureNotifier = (*linuxUserspaceHandle)(nil)
+var _ vowifi.TunnelPeerRouter = (*linuxUserspaceHandle)(nil)
