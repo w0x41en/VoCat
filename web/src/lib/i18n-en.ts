@@ -5,6 +5,18 @@
  * 富文本片段（嵌套链接/代码块的说明框）不走字典，在组件里按语言分支渲染。
  */
 export const EN_DICT: Record<string, string> = {
+  "通知记录": "Notification records",
+  "所有通知都会保存在本地，已送达的也可以再次发送": "Every notification is kept locally; delivered ones can be sent again",
+  "导出": "Export",
+  "已送达": "Delivered",
+  "未送达": "Not delivered",
+  "已保存到本地": "Kept locally",
+  "仅在 eUICC": "Only on eUICC",
+  "eUICC 已不保留": "No longer on eUICC",
+  "送达时间": "Delivered at",
+  "已尝试": "Attempts",
+  "上次失败": "Last failure",
+  "再次发送": "Send again",
   "缺少第 {parts} 段（共 {total} 段），运营商尚未送达": "Part {parts} of {total} not delivered by the carrier yet",
   "单点登录（SSO）": "Single sign-on (SSO)",
   "先绑定管理员账号，再开放外部身份登录": "Bind the administrator account before enabling external sign-in",

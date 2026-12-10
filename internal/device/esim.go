@@ -245,6 +245,8 @@ type euiccChannel struct {
 	qmiSession   nativeQMIEuiccSession
 	qmiSlot      uint8
 	resetOnClose bool
+	// journal, when bound, keeps signed notifications in vocat.db.
+	journal *notificationJournalScope
 }
 
 func (channel *euiccChannel) registerProfileRefresh(ctx context.Context) (bool, error) {
@@ -366,7 +368,7 @@ func (manager *Manager) openEuiccAID(ctx context.Context, id, aidHex string) (*e
 			// operation self-healing without disturbing an active AKA exchange.
 			continue
 		}
-		if attempt == 1 && isTransientEuiccCME(err) {
+		if attempt == 1 && isTransientEuiccCME(err) && simResetAllowed(ctx) {
 			// When SIM hot-swap occurs or the modem baseband APDU channel is stuck (+CME ERROR: 0),
 			// perform a soft SIM subsystem reset (AT+CFUN=0 -> AT+CFUN=1/4) to re-initialize
 			// card interface voltage and ATR without restarting the whole hardware module.
@@ -956,6 +958,9 @@ func (manager *Manager) ESIMSwitchProfile(ctx context.Context, id string, iccid 
 	if err != nil {
 		return err
 	}
+	// Whether the switch committed, failed, or rolled back, the card may now
+	// hold enable/disable notifications; back them up once it is released.
+	defer manager.TriggerESIMNotificationArchive(id)
 	defer manager.releaseProfileSwitchLease(id, lease)
 	ownerContext := context.WithValue(ctx, esimSwitchLeaseKey{}, lease)
 	// RF-off and EnableProfile belong to the same transaction. An ordinary

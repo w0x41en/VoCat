@@ -40,6 +40,9 @@ type Manager struct {
 	esimSwitchPending  map[string]struct{}
 	esimCacheMu        sync.RWMutex
 	esimCache          map[string]EsimInfo
+	esimJournalMu      sync.RWMutex
+	esimJournal        EsimNotificationJournal
+	esimArchiveRunning sync.Map // device ID -> true while a background backup runs
 	discoverer         modem.Discoverer
 	opener             modem.Opener
 	commandTimeout     time.Duration
@@ -694,6 +697,11 @@ func (manager *Manager) setResult(
 	snapshot *Snapshot,
 	err error,
 ) {
+	if snapshot != nil && snapshot.SIMChanged {
+		// The active profile may have changed outside VoCat; copy whatever
+		// notifications that left on the card.
+		defer manager.TriggerESIMNotificationArchive(id)
+	}
 	manager.mu.Lock()
 	if manager.devices[id] != state {
 		manager.mu.Unlock()

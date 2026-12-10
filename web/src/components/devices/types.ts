@@ -104,6 +104,14 @@ export interface EsimNotification {
   address?: string;
   aidHex?: string;
   canRetry?: boolean;
+  // onCard: the eUICC still lists it. stored: its signed body is kept in
+  // vocat.db. delivered: a receiver acknowledged it at least once.
+  onCard?: boolean;
+  stored?: boolean;
+  delivered?: boolean;
+  deliveredAt?: string;
+  attempts?: number;
+  lastError?: string;
 }
 export interface EsimDownloadForm {
   smdp: string;

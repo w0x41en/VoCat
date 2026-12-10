@@ -127,7 +127,7 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("sqlite schema version %d is newer than supported version %d", version, schemaVersion)
 	}
 	if version == schemaVersion {
-		return nil
+		return ensureAdditiveTables(ctx, db)
 	}
 
 	for nextVersion := version + 1; nextVersion <= schemaVersion; nextVersion++ {
@@ -166,6 +166,53 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit sqlite migration %d: %w", nextVersion, err)
+		}
+	}
+	return ensureAdditiveTables(ctx, db)
+}
+
+// additiveTables are created by name on every open instead of claiming a
+// schema version. This branch tracks upstream's numbered migrations; a local
+// table that only needs to exist must not take a number upstream may later
+// assign to something else. Ported from dev-legacy ad9ebcf/d89b4bf.
+var additiveTables = []string{
+	// Signed eUICC notifications (SGP.22 PendingNotification) kept until the
+	// receiving SM-DP+ acknowledges them, so a delete or install event can be
+	// re-sent even after the eUICC has dropped its own copy.
+	`CREATE TABLE IF NOT EXISTS esim_notifications (
+		eid TEXT NOT NULL,
+		sequence_number INTEGER NOT NULL,
+		device_id TEXT NOT NULL DEFAULT '',
+		aid_hex TEXT NOT NULL DEFAULT '',
+		event TEXT NOT NULL DEFAULT '',
+		iccid TEXT NOT NULL DEFAULT '',
+		address TEXT NOT NULL,
+		raw BLOB NOT NULL,
+		attempts INTEGER NOT NULL DEFAULT 0,
+		last_error TEXT NOT NULL DEFAULT '',
+		delivered_at INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY (eid, sequence_number)
+	)`,
+	`CREATE INDEX IF NOT EXISTS esim_notifications_pending_idx
+		ON esim_notifications(eid, delivered_at, address, sequence_number)`,
+	// eUICC storage each profile took when VoCat installed it. The card does
+	// not report per-profile size, so only profiles downloaded here have a row.
+	`CREATE TABLE IF NOT EXISTS esim_profile_sizes (
+		eid TEXT NOT NULL,
+		iccid TEXT NOT NULL,
+		bytes INTEGER NOT NULL,
+		measured INTEGER NOT NULL DEFAULT 1,
+		created_at INTEGER NOT NULL,
+		PRIMARY KEY (eid, iccid)
+	)`,
+}
+
+func ensureAdditiveTables(ctx context.Context, db *sql.DB) error {
+	for _, statement := range additiveTables {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("create additive table: %w", err)
 		}
 	}
 	return nil

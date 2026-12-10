@@ -518,6 +518,7 @@ func run(logger *slog.Logger, logs *loghub.Hub) error {
 	if err != nil {
 		return fmt.Errorf("create device manager: %w", err)
 	}
+	deviceManager.SetESIMNotificationJournal(esimNotificationJournal{store: database})
 	// Device startup has a separate budget because EC20 CFUN transitions can
 	// temporarily remove the USB serial transport, and OpenStick 410 deliberately
 	// delays its persisted VoWiFi policy after a cold boot. Do not reuse the short

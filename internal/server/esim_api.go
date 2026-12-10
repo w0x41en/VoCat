@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -65,6 +66,13 @@ func (s *Server) handleESIM(w http.ResponseWriter, r *http.Request, rest []strin
 			s.writeEsimNotifications(w, r, physicalID, physicalPresent)
 			return true
 		}
+		if len(rest) == 2 && rest[1] == "export" {
+			if !requireMethod(w, r, http.MethodGet) {
+				return true
+			}
+			s.writeEsimNotificationExport(w, r)
+			return true
+		}
 		if len(rest) == 4 && rest[2] == "actions" && rest[3] == "retry" {
 			if !requireMethod(w, r, http.MethodPost) {
 				return true
@@ -119,6 +127,61 @@ func (s *Server) writeEsimNotifications(w http.ResponseWriter, r *http.Request, 
 		items = []device.EsimNotification{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"items": items}})
+}
+
+// esimNotificationExport is one locally kept notification in the export
+// file. pendingNotification is the exact ES9+.HandleNotification body, so it
+// can be re-sent by hand: POST {"pendingNotification": ...} to
+// handleNotificationUrl with X-Admin-Protocol gsma/rsp/v2.2.2.
+type esimNotificationExport struct {
+	EID                   string     `json:"eid"`
+	SequenceNumber        uint64     `json:"sequenceNumber"`
+	Event                 string     `json:"event,omitempty"`
+	ICCID                 string     `json:"iccid,omitempty"`
+	Address               string     `json:"address"`
+	HandleNotificationURL string     `json:"handleNotificationUrl"`
+	DeviceID              string     `json:"deviceId,omitempty"`
+	AIDHex                string     `json:"aidHex,omitempty"`
+	Attempts              int        `json:"attempts"`
+	LastError             string     `json:"lastError,omitempty"`
+	CreatedAt             time.Time  `json:"createdAt"`
+	DeliveredAt           *time.Time `json:"deliveredAt,omitempty"`
+	PendingNotification   string     `json:"pendingNotification"`
+}
+
+// writeEsimNotificationExport downloads every notification kept in vocat.db,
+// for every eUICC VoCat has seen, so the archive survives the device.
+func (s *Server) writeEsimNotificationExport(w http.ResponseWriter, r *http.Request) {
+	values, err := s.store.AllESIMNotifications(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "esim_notification_export_failed", err.Error())
+		return
+	}
+	items := make([]esimNotificationExport, 0, len(values))
+	for _, value := range values {
+		item := esimNotificationExport{
+			EID:                   value.EID,
+			SequenceNumber:        value.SequenceNumber,
+			Event:                 value.Event,
+			ICCID:                 value.ICCID,
+			Address:               value.Address,
+			HandleNotificationURL: "https://" + value.Address + "/gsma/rsp2/es9plus/handleNotification",
+			DeviceID:              value.DeviceID,
+			AIDHex:                value.AIDHex,
+			Attempts:              value.Attempts,
+			LastError:             value.LastError,
+			CreatedAt:             value.CreatedAt,
+			PendingNotification:   base64.StdEncoding.EncodeToString(value.Raw),
+		}
+		if !value.DeliveredAt.IsZero() {
+			deliveredAt := value.DeliveredAt
+			item.DeliveredAt = &deliveredAt
+		}
+		items = append(items, item)
+	}
+	filename := "vocat-esim-notifications-" + time.Now().UTC().Format("20060102-150405") + ".json"
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (s *Server) handleEsimNotificationRetry(w http.ResponseWriter, r *http.Request, physicalID string, physicalPresent bool, rawSequenceNumber string) {

@@ -57,6 +57,8 @@ func (manager *Manager) ESIMDownloadProfile(ctx context.Context, id string, para
 		return nil, err
 	}
 	defer channel.close(context.Background())
+	// Keep the install notification locally before it is sent.
+	manager.bindNotificationJournalBestEffort(ctx, channel, id, targetEuiccAID(params.AIDHex))
 
 	// Free NVRAM before/after drives both the preflight check and space_delta.
 	freeBefore := 0

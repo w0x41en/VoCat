@@ -79,6 +79,9 @@ func (manager *Manager) ESIMDeleteProfile(ctx context.Context, id, iccid, aidHex
 		return nil, err
 	}
 	defer channel.close(context.Background())
+	// The delete notification is signed only while deleting; keep it (and
+	// every older one) locally before it is sent.
+	manager.bindNotificationJournalBestEffort(ctx, channel, id, targetEuiccAID(aidHex))
 
 	freeBefore, beforeKnown := 0, false
 	if info2, infoErr := channel.getEUICCInfo2(ctx); infoErr == nil {

@@ -152,5 +152,8 @@ func (manager *Manager) ESIMDisableProfile(ctx context.Context, id, iccid, aidHe
 	}
 	manager.markCachedProfileDisabled(id, strings.TrimSpace(iccid))
 	manager.startProfileSwitchRecovery(id)
+	// The disable notification must not exist only on the card; back it up
+	// once the modem has recovered.
+	manager.TriggerESIMNotificationArchive(id)
 	return nil
 }

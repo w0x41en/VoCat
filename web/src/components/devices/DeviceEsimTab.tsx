@@ -516,6 +516,7 @@ export function DeviceEsimTab({ deviceId, deviceImei, isActive, deviceOnline, re
         />
       ))}
       <EsimNotificationsModal
+        exportUrl={`/api/devices/${encodeURIComponent(deviceId)}/esim/notifications/export`}
         open={notificationsOpen}
         loading={notificationsLoading}
         items={notifications}

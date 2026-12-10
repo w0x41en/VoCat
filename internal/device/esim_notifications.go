@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
+	"time"
 )
 
 // EsimNotification is one notification retained by an eUICC until its receiver
@@ -18,6 +20,16 @@ type EsimNotification struct {
 	Address        string `json:"address,omitempty"`
 	AIDHex         string `json:"aidHex,omitempty"`
 	CanRetry       bool   `json:"canRetry"`
+	// OnCard: the eUICC still lists it. Stored: its signed body is in the
+	// local journal, so it can be re-sent even after the card drops it.
+	// Delivered: a receiver acknowledged it at least once; it stays listed
+	// and can be sent again.
+	OnCard      bool       `json:"onCard"`
+	Stored      bool       `json:"stored"`
+	Delivered   bool       `json:"delivered"`
+	DeliveredAt *time.Time `json:"deliveredAt,omitempty"`
+	Attempts    int        `json:"attempts,omitempty"`
+	LastError   string     `json:"lastError,omitempty"`
 
 	raw []byte
 }
@@ -281,13 +293,41 @@ func (channel *euiccChannel) removeNotification(ctx context.Context, sequenceNum
 	return removeNotificationResult(payload)
 }
 
-func (channel *euiccChannel) deliverNotification(ctx context.Context, notification EsimNotification) error {
-	client, err := newES9PClient(ctx, notification.Address)
+// sendNotificationToReceiver posts one signed notification over ES9+. Tests
+// replace it.
+var sendNotificationToReceiver = func(ctx context.Context, address string, raw []byte) error {
+	client, err := newES9PClient(ctx, address)
 	if err != nil {
 		return err
 	}
-	if err := client.handleNotification(ctx, notification.raw); err != nil {
+	return client.handleNotification(ctx, raw)
+}
+
+// deliverNotification keeps a local copy of the signed notification, sends it,
+// and removes it from the eUICC only after the receiver acknowledged it.
+func (channel *euiccChannel) deliverNotification(ctx context.Context, notification EsimNotification) error {
+	if channel.journal != nil {
+		_ = channel.journal.keep(ctx, notification)
+	}
+	return channel.sendRetainedNotification(ctx, notification)
+}
+
+// sendRetainedNotification sends a notification the eUICC still holds. With a
+// journal bound, the card's copy is removed only when the receiver
+// acknowledged it AND the journal holds the same signed body; otherwise the
+// card stays the copy of record and a later pass may send it again, which
+// receivers tolerate. Without a journal the card copy is removed on ack.
+func (channel *euiccChannel) sendRetainedNotification(ctx context.Context, notification EsimNotification) error {
+	if err := sendNotificationToReceiver(ctx, notification.Address, notification.raw); err != nil {
+		channel.journal.attempt(ctx, notification.SequenceNumber, err)
 		return err
+	}
+	channel.journal.attempt(ctx, notification.SequenceNumber, nil)
+	if channel.journal != nil && !channel.journal.holds(ctx, notification) {
+		channel.journal.warn("eSIM notification acknowledged but kept on eUICC: no local copy",
+			"category", "esim", "event", "notification_kept_on_card",
+			"sequence", notification.SequenceNumber, "address", notification.Address)
+		return nil
 	}
 	if err := channel.removeNotification(ctx, notification.SequenceNumber); err != nil {
 		return fmt.Errorf("notification acknowledged but could not be removed from eUICC: %w", err)
@@ -295,9 +335,46 @@ func (channel *euiccChannel) deliverNotification(ctx context.Context, notificati
 	return nil
 }
 
+// archiveNotifications saves every listed card notification that has no
+// local copy yet, without sending anything. It reports which sequence numbers
+// are in the journal afterwards and why the others are not.
+func (channel *euiccChannel) archiveNotifications(ctx context.Context, listed []EsimNotification) (map[uint64]EsimNotificationRecord, error) {
+	if channel.journal == nil {
+		return nil, errNotificationJournalUnavailable
+	}
+	stored := make(map[uint64]EsimNotificationRecord, len(listed))
+	var failures []error
+	for _, notification := range listed {
+		if record, found := channel.journal.lookup(ctx, notification.SequenceNumber); found && len(record.Raw) > 0 {
+			stored[notification.SequenceNumber] = record
+			continue
+		}
+		pending, err := channel.retrieveNotifications(ctx, &notification.SequenceNumber)
+		if err == nil {
+			err = fmt.Errorf("esim: notification %d was not returned by eUICC", notification.SequenceNumber)
+			for _, candidate := range pending {
+				if candidate.SequenceNumber != notification.SequenceNumber {
+					continue
+				}
+				err = channel.journal.keep(ctx, candidate)
+				if err == nil {
+					record, _ := channel.journal.lookup(ctx, candidate.SequenceNumber)
+					stored[candidate.SequenceNumber] = record
+				}
+				break
+			}
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("notification %d: %w", notification.SequenceNumber, err))
+		}
+	}
+	return stored, errors.Join(failures...)
+}
+
 // deliverPendingNotifications sends each receiver's notifications oldest first.
-// A failed item stops only that receiver's group so a later sequence number can
-// never overtake it and make the older notification stale.
+// A failed item stops sending to that receiver so a later sequence number can
+// never overtake it and make the older notification stale, but the later
+// items are still read and kept locally so nothing exists only on the eUICC.
 func (channel *euiccChannel) deliverPendingNotifications(ctx context.Context) error {
 	notifications, err := channel.listNotifications(ctx)
 	if err != nil {
@@ -306,18 +383,26 @@ func (channel *euiccChannel) deliverPendingNotifications(ctx context.Context) er
 	blockedAddresses := make(map[string]bool)
 	var failures []error
 	for _, notification := range notifications {
-		if blockedAddresses[notification.Address] {
-			continue
-		}
 		pending, retrieveErr := channel.retrieveNotifications(ctx, &notification.SequenceNumber)
+		var candidate *EsimNotification
 		if retrieveErr == nil {
 			retrieveErr = fmt.Errorf("esim: notification %d was not returned by eUICC", notification.SequenceNumber)
-			for _, candidate := range pending {
-				if candidate.SequenceNumber == notification.SequenceNumber {
-					retrieveErr = channel.deliverNotification(ctx, candidate)
+			for index := range pending {
+				if pending[index].SequenceNumber == notification.SequenceNumber {
+					candidate = &pending[index]
+					retrieveErr = nil
 					break
 				}
 			}
+		}
+		if candidate != nil && channel.journal != nil {
+			_ = channel.journal.keep(ctx, *candidate)
+		}
+		if blockedAddresses[notification.Address] {
+			continue
+		}
+		if retrieveErr == nil {
+			retrieveErr = channel.sendRetainedNotification(ctx, *candidate)
 		}
 		if retrieveErr != nil {
 			blockedAddresses[notification.Address] = true
@@ -327,8 +412,122 @@ func (channel *euiccChannel) deliverPendingNotifications(ctx context.Context) er
 	return errors.Join(failures...)
 }
 
+// archiveChannelNotifications copies every card notification without a local
+// copy into the journal. An unconfigured journal is not an error.
+func (manager *Manager) archiveChannelNotifications(ctx context.Context, channel *euiccChannel, id string) error {
+	if channel.journal == nil {
+		return nil
+	}
+	listed, err := channel.listNotifications(ctx)
+	if err != nil {
+		return fmt.Errorf("esim: list notifications to keep locally: %w", err)
+	}
+	if _, err := channel.archiveNotifications(ctx, listed); err != nil {
+		manager.logESIMNotification(slog.LevelWarn, "eSIM notifications could not all be kept locally",
+			"event", "notification_archive_incomplete", "device_id", id, "error", err)
+		return err
+	}
+	return nil
+}
+
+func (manager *Manager) logESIMNotification(level slog.Level, message string, attributes ...any) {
+	if manager.logger == nil {
+		return
+	}
+	manager.logger.Log(context.Background(), level, message, append([]any{"category", "esim"}, attributes...)...)
+}
+
+type noSIMResetKey struct{}
+
+// withoutSIMReset marks background notification work. If the eUICC channel
+// is stuck it gives up instead of power-cycling the SIM, which would drop
+// cellular and VoWiFi registration for a backup that can wait.
+func withoutSIMReset(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noSIMResetKey{}, true)
+}
+
+func simResetAllowed(ctx context.Context) bool {
+	forbidden, _ := ctx.Value(noSIMResetKey{}).(bool)
+	return !forbidden
+}
+
+// ESIMArchiveNotifications copies every notification retained by the card's
+// eUICCs into the local journal without sending any of them. It only reads
+// the card and never resets the SIM.
+func (manager *Manager) ESIMArchiveNotifications(ctx context.Context, id string) error {
+	if manager.notificationJournal() == nil {
+		return errNotificationJournalUnavailable
+	}
+	if manager.esimRecoveryActive(id) {
+		return errESIMRecovering
+	}
+	ctx = withoutSIMReset(ctx)
+	manager.lockESIM()
+	defer manager.unlockESIM()
+	if err := manager.waitForESIMRecovery(ctx, id); err != nil {
+		return err
+	}
+	var failures []error
+	for _, aid := range manager.discoverEuiccAIDs(ctx, id) {
+		channel, err := manager.openEuiccAID(ctx, id, aid)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		if err := manager.bindNotificationJournal(ctx, channel, id, aid); err != nil {
+			failures = append(failures, err)
+		} else if err := manager.archiveChannelNotifications(ctx, channel, id); err != nil {
+			failures = append(failures, err)
+		}
+		channel.close(context.Background())
+	}
+	return errors.Join(failures...)
+}
+
+// TriggerESIMNotificationArchive backs the card's notifications up in the
+// background, after a profile operation or when the active profile changed
+// outside VoCat. A trigger while one is already running for the device is
+// dropped.
+func (manager *Manager) TriggerESIMNotificationArchive(id string) {
+	if manager.notificationJournal() == nil {
+		return
+	}
+	if _, running := manager.esimArchiveRunning.LoadOrStore(id, true); running {
+		return
+	}
+	go func() {
+		defer manager.esimArchiveRunning.Delete(id)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if err := manager.waitForESIMRecovery(ctx, id); err != nil {
+			return
+		}
+		err := manager.ESIMArchiveNotifications(ctx, id)
+		if errors.Is(err, errESIMRecovering) {
+			return
+		}
+		if err != nil {
+			manager.logESIMNotification(slog.LevelInfo, "eSIM notification backup deferred",
+				"event", "notification_archive_deferred", "device_id", id, "error", err)
+			return
+		}
+		manager.logESIMNotification(slog.LevelInfo, "eSIM notifications backed up locally",
+			"event", "notification_archive_done", "device_id", id)
+	}()
+}
+
+func (manager *Manager) bindNotificationJournalBestEffort(ctx context.Context, channel *euiccChannel, id, aidHex string) {
+	err := manager.bindNotificationJournal(ctx, channel, id, aidHex)
+	if err != nil && !errors.Is(err, errNotificationJournalUnavailable) {
+		manager.logESIMNotification(slog.LevelWarn, "eSIM notifications will not be kept locally",
+			"event", "notification_journal_unbound", "device_id", id, "error", err)
+	}
+}
+
 // ESIMNotifications returns the notifications retained across every eUICC
-// storage exposed by the physical card.
+// storage exposed by the physical card, together with every locally kept one
+// the card no longer lists, delivered or not. A card notification that has no
+// local copy yet is read and saved here, so listing also backs the card up.
 func (manager *Manager) ESIMNotifications(ctx context.Context, id string) ([]EsimNotification, error) {
 	manager.lockESIM()
 	defer manager.unlockESIM()
@@ -345,16 +544,13 @@ func (manager *Manager) ESIMNotifications(ctx context.Context, id string) ([]Esi
 			lastErr = err
 			continue
 		}
-		notifications, retrieveErr := channel.listNotifications(ctx)
+		notifications, listErr := manager.collectNotifications(ctx, channel, id, aid)
 		channel.close(context.Background())
-		if retrieveErr != nil {
-			lastErr = retrieveErr
+		if listErr != nil {
+			lastErr = listErr
 			continue
 		}
 		succeeded = true
-		for index := range notifications {
-			notifications[index].AIDHex = aid
-		}
 		all = append(all, notifications...)
 	}
 	if !succeeded && lastErr != nil {
@@ -363,8 +559,53 @@ func (manager *Manager) ESIMNotifications(ctx context.Context, id string) ([]Esi
 	return all, nil
 }
 
-// ESIMRetryNotification sends one retained notification and removes it from the
-// eUICC only after the receiver returns the SGP.22 success acknowledgement.
+func (manager *Manager) collectNotifications(ctx context.Context, channel *euiccChannel, id, aid string) ([]EsimNotification, error) {
+	notifications, err := channel.listNotifications(ctx)
+	if err != nil {
+		return nil, err
+	}
+	manager.bindNotificationJournalBestEffort(ctx, channel, id, aid)
+	if channel.journal == nil {
+		for index := range notifications {
+			notifications[index].AIDHex = aid
+			notifications[index].OnCard = true
+		}
+		return notifications, nil
+	}
+	// A card item that cannot be read is still listed, just not Stored.
+	stored, _ := channel.archiveNotifications(ctx, notifications)
+	onCard := make(map[uint64]bool, len(notifications))
+	for index := range notifications {
+		notification := &notifications[index]
+		notification.AIDHex = aid
+		notification.OnCard = true
+		onCard[notification.SequenceNumber] = true
+		if record, ok := stored[notification.SequenceNumber]; ok {
+			notification.applyRecord(record)
+		}
+	}
+	records, err := channel.journal.journal.ESIMNotificationRecords(ctx, channel.journal.eid)
+	if err != nil {
+		manager.logESIMNotification(slog.LevelWarn, "locally kept eSIM notifications could not be read",
+			"event", "notification_journal_list_failed", "device_id", id, "error", err)
+		return notifications, nil
+	}
+	for _, record := range records {
+		if onCard[record.SequenceNumber] {
+			continue
+		}
+		notification := record.notification()
+		notification.AIDHex = aid
+		notifications = append(notifications, notification)
+	}
+	return notifications, nil
+}
+
+// ESIMRetryNotification sends one notification and removes it from the eUICC
+// only after the receiver returns the SGP.22 success acknowledgement. The
+// card's copy is used when it can still be read; otherwise the local copy is
+// sent, which also covers notifications the card has already dropped and ones
+// that were delivered before and are being sent again.
 func (manager *Manager) ESIMRetryNotification(ctx context.Context, id, aidHex string, sequenceNumber uint64) error {
 	manager.lockESIM()
 	defer manager.unlockESIM()
@@ -376,14 +617,33 @@ func (manager *Manager) ESIMRetryNotification(ctx context.Context, id, aidHex st
 		return err
 	}
 	defer channel.close(context.Background())
-	notifications, err := channel.retrieveNotifications(ctx, &sequenceNumber)
-	if err != nil {
-		return err
-	}
-	for _, notification := range notifications {
-		if notification.SequenceNumber == sequenceNumber {
-			return channel.deliverNotification(ctx, notification)
+	manager.bindNotificationJournalBestEffort(ctx, channel, id, aidHex)
+	notifications, retrieveErr := channel.retrieveNotifications(ctx, &sequenceNumber)
+	if retrieveErr == nil {
+		for _, notification := range notifications {
+			if notification.SequenceNumber == sequenceNumber {
+				return channel.deliverNotification(ctx, notification)
+			}
 		}
 	}
-	return fmt.Errorf("esim: notification %d was not found", sequenceNumber)
+	record, found := channel.journal.lookup(ctx, sequenceNumber)
+	if !found {
+		if retrieveErr != nil {
+			return retrieveErr
+		}
+		return fmt.Errorf("esim: notification %d was not found", sequenceNumber)
+	}
+	notification := record.notification()
+	if err := sendNotificationToReceiver(ctx, notification.Address, notification.raw); err != nil {
+		channel.journal.attempt(ctx, sequenceNumber, err)
+		return err
+	}
+	channel.journal.attempt(ctx, sequenceNumber, nil)
+	// The card may still hold it if only the read failed; removing an
+	// already-removed notification is reported as success.
+	if err := channel.removeNotification(ctx, sequenceNumber); err != nil {
+		manager.logESIMNotification(slog.LevelWarn, "eSIM notification acknowledged but not removed from eUICC",
+			"event", "notification_remove_failed", "device_id", id, "sequence", sequenceNumber, "error", err)
+	}
+	return nil
 }
