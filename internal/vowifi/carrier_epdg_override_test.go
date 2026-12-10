@@ -20,6 +20,12 @@ func TestResolveCarrierProfileGlobeOverride(t *testing.T) {
 				profile.IKEProposal != IKEProposalModern || profile.IMSIPSecEncryption != "aes-cbc" {
 				t.Fatalf("profile = %#v", profile)
 			}
+			// Globe's SBC answers a REGISTER carrying the placeholder PANI
+			// (i-wlan-node-id=ffffffffffff) with 403 "Service not allowed in
+			// this location" / Warning 399 SBC "HMR Deny".
+			if profile.PANIEnabled == nil || *profile.PANIEnabled {
+				t.Fatalf("Globe PANI must be disabled, got %v", profile.PANIEnabled)
+			}
 			epdg, err := DeriveEPDG(test.identity)
 			if err != nil || epdg != "weconnect.globe.com.ph" {
 				t.Fatalf("DeriveEPDG = %q, %v; want weconnect.globe.com.ph", epdg, err)
