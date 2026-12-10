@@ -239,6 +239,14 @@ func TestOutgoingLocalNumberUsesIMSPhoneContextAndMMTelHeaders(t *testing.T) {
 			t.Fatalf("INVITE omitted %q:\n%s", expected, wire)
 		}
 	}
+	_, callIDLine, found := strings.Cut(wire, "\r\nCall-ID: ")
+	if !found {
+		t.Fatalf("outgoing INVITE has no Call-ID:\n%s", wire)
+	}
+	callID, _, _ := strings.Cut(callIDLine, "\r\n")
+	if callID == "" || strings.ContainsAny(callID, ":[]@") {
+		t.Fatalf("outgoing Call-ID is not a bare SIP token: %q", callID)
+	}
 }
 
 func TestDialogRequestOmitsPAccessNetworkInfoWhenProfileDisablesPANI(t *testing.T) {

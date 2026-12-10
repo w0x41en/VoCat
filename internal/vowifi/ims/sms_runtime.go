@@ -1181,7 +1181,7 @@ func (session *Session) sendSIPMessageWithIdentity(
 	if err != nil {
 		return nil, err
 	}
-	callID := callToken + "@" + addressHost(session.conn.LocalAddr())
+	callID := callToken
 	session.mu.Lock()
 	cseq := session.cseq
 	session.cseq++

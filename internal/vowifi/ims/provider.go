@@ -758,7 +758,10 @@ func newSessionWithContext(
 		transport:          transport,
 		mtuCompatibility:   tunnel.MTUCompatibility,
 		conn:               connection,
-		callID:             callToken + "@" + addressHost(connection.LocalAddr()),
+		// Keep Call-ID a bare token: an IPv6 address after "@" is not valid
+		// in RFC 3261 Call-ID grammar (Lebara answers it with a bare 403) and
+		// needlessly exposes the tunnel address.
+		callID:             callToken,
 		fromTag:            fromTag,
 		instanceID:         instanceURI,
 		instanceUUID:       instanceID,

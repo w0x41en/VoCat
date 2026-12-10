@@ -104,7 +104,7 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
 	if err != nil {
 		return vowifi.Call{}, err
 	}
-	callID := callToken + "@" + addressHost(session.conn.LocalAddr())
+	callID := callToken
 	carrierProfile := vowifi.ResolveCarrierProfile(session.request.Identity)
 	target := callTargetURI(number, session.identity.domain, carrierProfile)
 	session.mu.Lock()

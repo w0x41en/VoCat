@@ -461,7 +461,7 @@ func (session *Session) sendUSSIInvite(ctx context.Context, dialstring string) (
 		return nil, nil, err
 	}
 
-	callID := callToken + "@" + addressHost(session.conn.LocalAddr())
+	callID := callToken
 	domain := session.identity.domain
 	if domain == "" {
 		domain = "ims.mnc001.mcc001.3gppnetwork.org"
