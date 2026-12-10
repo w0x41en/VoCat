@@ -38,6 +38,12 @@ const (
 )
 
 type imsCall struct {
+	// An offerless re-INVITE (a session-timer refresh from many SBCs) is
+	// answered with the current description as the offer; its ACK carries
+	// the answer.
+	reinviteOfferCSeq uint32
+	reinviteOffered   bool
+
 	public         vowifi.Call
 	callID         string
 	target         string
@@ -524,6 +530,11 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 		callID := strings.TrimSpace(request.value("Call-ID"))
 		session.callMu.Lock()
 		call := session.calls[callID]
+		session.callMu.Unlock()
+		if call != nil && session.handleReINVITEACK(request, call) {
+			return true
+		}
+		session.callMu.Lock()
 		if call != nil && call.ackDone != nil {
 			close(call.ackDone)
 			call.ackDone = nil
@@ -712,6 +723,32 @@ func (session *Session) sendPRACK(call *imsCall, response *sipResponse) {
 	}
 }
 
+// handleReINVITEACK applies the SDP answer an ACK carries for the offer put
+// in the 200 to an offerless re-INVITE. An ACK without a usable answer keeps
+// the current media: dropping a working call over a session refresh would be
+// worse than ignoring the answer.
+func (session *Session) handleReINVITEACK(request *sipRequest, call *imsCall) bool {
+	cseq, method, err := cseqNumber(request.value("CSeq"))
+	session.callMu.Lock()
+	matches := err == nil && method == "ACK" && call.reinviteOffered && cseq == call.reinviteOfferCSeq
+	if matches {
+		call.reinviteOffered = false
+	}
+	session.callMu.Unlock()
+	if !matches {
+		return false
+	}
+	result := "no_answer"
+	if len(request.Body) > 0 && call.media != nil {
+		result = "applied"
+		if err := call.media.configureRemote(request.Body); err != nil {
+			result = "rejected: " + err.Error()
+		}
+	}
+	session.logCall("ims_reinvite_ack_received", call, "answer", safeSIPDiagnostic(result))
+	return true
+}
+
 func (session *Session) handleDialogOffer(request *sipRequest, respond func([]byte) error, call *imsCall) bool {
 	var body []byte
 	if len(request.Body) > 0 {
@@ -724,6 +761,19 @@ func (session *Session) handleDialogOffer(request *sipRequest, respond func([]by
 		body = call.media.answerSDP(session.localMediaIP())
 		session.startCallMedia(call)
 		session.setCallMediaReady(call.callID)
+	} else if request.Method == "INVITE" && call.media != nil && call.media.ready() {
+		// RFC 3261 14.2: a re-INVITE without an offer needs one in the 200.
+		// Re-offering the unchanged session keeps the SDP version (RFC 3264
+		// section 8), so a session refresh cannot change the media. Ported
+		// from dev-legacy 94d436d.
+		if cseq, method, err := cseqNumber(request.value("CSeq")); err == nil && method == "INVITE" {
+			session.callMu.Lock()
+			call.reinviteOfferCSeq = cseq
+			call.reinviteOffered = true
+			session.callMu.Unlock()
+		}
+		body = call.media.answerSDP(session.localMediaIP())
+		session.logCall("ims_reinvite_offerless", call)
 	}
 	extraHeaders := []string(nil)
 	if request.Method == "INVITE" {
