@@ -317,12 +317,14 @@ func (manager *Manager) SetNetwork(
 				manager.setResult(id, state, nil, openErr)
 				return NetworkResult{}, fmt.Errorf("prepare native QMI registration: %w", openErr)
 			}
-			registrationErr := ensureNativeQMIRegistration(
-				registrationContext,
-				registrationSession,
-				qmiRegistrationRequestAutomatic(),
-				true,
-			)
+			// Do not rewrite the automatic-selection preference when NAS is
+			// already camped: on OpenStick firmware that write starts a fresh
+			// network search and briefly drops a usable roaming attach.
+			reused, registrationErr := ensureNativeQMIDataRegistration(registrationContext, registrationSession)
+			if reused && manager.logger != nil {
+				manager.logger.Info("QMI data registration already ready",
+					"category", "roaming", "event", "qmi_data_registration_reused", "device_id", id)
+			}
 			_ = registrationSession.Close()
 			cancel()
 			if registrationErr != nil {

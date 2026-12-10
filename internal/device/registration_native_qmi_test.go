@@ -269,3 +269,52 @@ func TestIsNativeQMICandidateRequiresOpenStickWWANPair(t *testing.T) {
 		})
 	}
 }
+func TestEnsureNativeQMIDataRegistrationReusesAttachedServingSystem(t *testing.T) {
+	session := &fakeNativeQMIRegistrationSession{
+		mode: qmi.ModeOnline,
+		serving: []*qmi.ServingSystem{{
+			RegistrationState: qmi.RegStateRoaming,
+			PSAttached:        true,
+		}},
+	}
+
+	reused, err := ensureNativeQMIDataRegistration(context.Background(), session)
+	if err != nil {
+		t.Fatalf("ensure native QMI data registration: %v", err)
+	}
+	if !reused {
+		t.Fatal("reused = false, want true for an attached roaming serving system")
+	}
+	if len(session.setPreferences) != 0 || len(session.registerRequests) != 0 ||
+		session.forceSearches != 0 || len(session.attachRequests) != 0 {
+		t.Fatalf("data preparation restarted NAS: preferences=%v register=%v force=%d attach=%v",
+			session.setPreferences, session.registerRequests, session.forceSearches, session.attachRequests)
+	}
+}
+
+func TestEnsureNativeQMIDataRegistrationAttachesWithoutSearching(t *testing.T) {
+	session := &fakeNativeQMIRegistrationSession{
+		mode: qmi.ModeOnline,
+		serving: []*qmi.ServingSystem{
+			{RegistrationState: qmi.RegStateRegistered, PSAttached: false},
+			{RegistrationState: qmi.RegStateRegistered, PSAttached: false},
+			{RegistrationState: qmi.RegStateRegistered, PSAttached: true},
+		},
+	}
+
+	reused, err := ensureNativeQMIDataRegistration(context.Background(), session)
+	if err != nil {
+		t.Fatalf("ensure native QMI data registration: %v", err)
+	}
+	if reused {
+		t.Fatal("reused = true, want attach path for PS-detached serving system")
+	}
+	if len(session.setPreferences) != 0 || len(session.registerRequests) != 0 || session.forceSearches != 0 {
+		t.Fatalf("PS attach path changed network selection: preferences=%v register=%v force=%d",
+			session.setPreferences, session.registerRequests, session.forceSearches)
+	}
+	if len(session.attachRequests) != 1 || !session.attachRequests[0] {
+		t.Fatalf("attach requests = %v, want one attach", session.attachRequests)
+	}
+}
+

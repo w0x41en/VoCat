@@ -406,6 +406,35 @@ func triggerNativeQMIManualRegistration(
 // ensureNativeQMIRegistration runs the NAS registration sequence used on
 // OpenStick.  The modem's AT+COPS surface on this firmware only changes
 // presentation; it does not reliably drive this NAS state machine.
+// ensureNativeQMIDataRegistration prepares NAS for a data session without
+// needlessly restarting network selection. A registered and packet-attached
+// serving system is reused as-is; a registered but detached one only gets a
+// packet attach, keeping the current PLMN and selection preference. The full
+// automatic registration (which also restores online mode) is kept for a
+// modem that is offline, unregistered, or unreadable. Ported from dev-legacy
+// 24dcb5d.
+func ensureNativeQMIDataRegistration(
+	ctx context.Context,
+	session nativeQMIRegistrationSession,
+) (bool, error) {
+	if session == nil {
+		return false, errors.New("QMI NAS registration session is unavailable")
+	}
+	// NAS may keep a stale registered indication after DMS left online mode,
+	// so only trust the serving system while the modem is online.
+	mode, modeErr := session.GetOperatingMode(ctx)
+	if modeErr == nil && mode == qmi.ModeOnline {
+		serving, servingErr := session.GetServingSystem(ctx)
+		if servingErr == nil && serving != nil && qmiRegistrationStateRegistered(serving.RegistrationState) {
+			if serving.PSAttached {
+				return true, nil
+			}
+			return false, ensureNativeQMIRegistration(ctx, session, qmiRegistrationRequestAutomatic(), false)
+		}
+	}
+	return false, ensureNativeQMIRegistration(ctx, session, qmiRegistrationRequestAutomatic(), true)
+}
+
 func ensureNativeQMIRegistration(
 	ctx context.Context,
 	session nativeQMIRegistrationSession,
