@@ -1238,6 +1238,7 @@ func storedSMSResponse(message store.SMSMessage) map[string]any {
 		"status":         message.Status,
 		"source":         message.Source,
 		"parts_total":    message.PartsTotal,
+		"parts_missing":  store.MissingConcatParts(message.Extra, message.PartsTotal),
 		"delivery_state": message.DeliveryState,
 	}
 }

@@ -371,6 +371,9 @@ export interface SMSMessage {
   timestamp: string;
   status: string;
   source?: string;
+  partsTotal?: number;
+  // Segments of a long SMS the network has not delivered yet; absent when complete.
+  partsMissing?: number[] | null;
   deliveryState?: string;
 }
 

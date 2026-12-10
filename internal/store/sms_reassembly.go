@@ -40,6 +40,35 @@ func ConcatSMSReadyToNotify(messageID string, extra json.RawMessage) bool {
 	return complete
 }
 
+// MissingConcatParts lists, in order, the segment numbers an inbound
+// concatenated SMS row is still waiting for. It returns nil for a plain message
+// and for a complete one. A long SMS whose first part the network never
+// delivered otherwise shows only its tail, which reads like a truncated message.
+// Ported from dev-legacy 2a90e31.
+func MissingConcatParts(extra json.RawMessage, partsTotal int) []int {
+	if partsTotal < 2 {
+		return nil
+	}
+	document, err := decodeJSONObject(extra)
+	if err != nil {
+		return nil
+	}
+	if _, concat := document["concat"].(map[string]any); !concat {
+		return nil
+	}
+	if complete, _ := document["concat_complete"].(bool); complete {
+		return nil
+	}
+	stored, _ := document["concat_parts"].(map[string]any)
+	var missing []int
+	for sequence := 1; sequence <= partsTotal; sequence++ {
+		if _, ok := stored[strconv.Itoa(sequence)]; !ok {
+			missing = append(missing, sequence)
+		}
+	}
+	return missing
+}
+
 // SMSDecodeError exposes safe parser status without exposing raw SMS bytes.
 func SMSDecodeError(extra json.RawMessage) string {
 	document, err := decodeJSONObject(extra)

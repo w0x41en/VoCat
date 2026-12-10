@@ -227,6 +227,14 @@ export function ThreadPanel(props: ThreadPanelProps) {
   {messageBody(m) || (
     <span className="text-gray-400">{t("短信正文为空")}</span>
   )}
+  {m.partsMissing?.length ? (
+    <div className="mt-2 text-xs text-amber-600 dark:text-amber-400">
+      {tf("缺少第 {parts} 段（共 {total} 段），运营商尚未送达", {
+        parts: m.partsMissing.join(", "),
+        total: m.partsTotal ?? "?",
+      })}
+    </div>
+  ) : null}
 </div>
 </div>
         </div>

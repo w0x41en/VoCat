@@ -5,6 +5,7 @@
  * 富文本片段（嵌套链接/代码块的说明框）不走字典，在组件里按语言分支渲染。
  */
 export const EN_DICT: Record<string, string> = {
+  "缺少第 {parts} 段（共 {total} 段），运营商尚未送达": "Part {parts} of {total} not delivered by the carrier yet",
   "单点登录（SSO）": "Single sign-on (SSO)",
   "先绑定管理员账号，再开放外部身份登录": "Bind the administrator account before enabling external sign-in",
   "保存 SSO 配置": "Save SSO settings",
