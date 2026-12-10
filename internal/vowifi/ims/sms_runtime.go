@@ -953,32 +953,227 @@ func (session *Session) sendLoggedDeliveryReport(request *sipRequest, report []b
 		"stage", "delivery_report", "report_type", reportType)
 }
 
+// sendDeliveryReport answers an inbound RP-DATA. Some IP-SM-GWs assert a
+// bare host that does not route a reply, so the report tries, in order, the
+// asserted user identity, the RP-OA service centre, the asserted host, and
+// only then From; the first route a peer accepts is tried first next time.
+// Ported from dev-legacy 1a3a1c1/bf7cdcd.
 func (session *Session) sendDeliveryReport(request *sipRequest, report []byte) error {
-	target := firstURI(request.value("P-Asserted-Identity"))
-	if target == "" {
-		target = firstURI(request.value("From"))
+	originating := ""
+	if payload, _, err := extractSMSPayload(request); err == nil {
+		if message, parseErr := parseRPDU(payload); parseErr == nil {
+			originating = message.originating
+		}
 	}
-	if target == "" {
+	asserted := firstURI(request.value("P-Asserted-Identity"))
+	routeKey := deliveryRouteKey(asserted, originating)
+	targets := promoteDeliveryRoute(
+		session.deliveryReportTargets(request, originating),
+		session.acceptedDeliveryRoute(routeKey),
+	)
+	if len(targets) == 0 {
 		return errors.New("ims: SMS MESSAGE omitted a delivery-report target")
 	}
-	// TS 24.341 5.3.2.4 uses a public identity of the SMS receiver.
-	// Prefer the called identity only if the registrar associated it with us.
-	response, err := session.sendSIPMessageWithIdentity(
-		context.Background(),
-		target,
-		report,
-		strings.TrimSpace(request.value("Call-ID")),
-		smsContentType,
-		"smsip",
-		request.value("P-Called-Party-ID"),
-	)
-	if err != nil {
-		return err
+	var failures []error
+	for index, candidate := range targets {
+		// TS 24.341 5.3.2.4 uses a public identity of the SMS receiver.
+		// Prefer the called identity only if the registrar associated it with us.
+		response, err := session.sendSIPMessageWithIdentity(
+			context.Background(),
+			candidate.uri,
+			report,
+			strings.TrimSpace(request.value("Call-ID")),
+			smsContentType,
+			"smsip",
+			request.value("P-Called-Party-ID"),
+		)
+		if err != nil {
+			// A transport failure is not something a different Request-URI can
+			// repair, and the service centre will redeliver anyway.
+			return errors.Join(append(failures, err)...)
+		}
+		if response.StatusCode >= 200 && response.StatusCode < 300 {
+			if index > 0 {
+				session.logInboundSMS(slog.LevelInfo, "IMS delivery report accepted on a fallback route", request,
+					"stage", "delivery_report", "route", candidate.source, "attempt", index+1)
+			}
+			session.rememberDeliveryRoute(routeKey, candidate.source)
+			return nil
+		}
+		failures = append(failures, fmt.Errorf("ims: SMS delivery report to %s returned SIP %d", candidate.source, response.StatusCode))
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return fmt.Errorf("ims: SMS delivery report returned SIP %d", response.StatusCode)
+	return errors.Join(failures...)
+}
+
+type deliveryReportCandidate struct {
+	uri    string
+	source string
+}
+
+func deliveryRouteKey(asserted, originating string) string {
+	if asserted = strings.TrimSpace(asserted); asserted != "" {
+		return strings.ToLower(asserted)
 	}
-	return nil
+	return normalizeE164(originating)
+}
+
+func (session *Session) acceptedDeliveryRoute(key string) string {
+	if key == "" {
+		return ""
+	}
+	session.deliveryRoutesMu.Lock()
+	defer session.deliveryRoutesMu.Unlock()
+	return session.deliveryRoutes[key]
+}
+
+func (session *Session) rememberDeliveryRoute(key, source string) {
+	if key == "" || source == "" {
+		return
+	}
+	session.deliveryRoutesMu.Lock()
+	defer session.deliveryRoutesMu.Unlock()
+	if session.deliveryRoutes == nil {
+		session.deliveryRoutes = make(map[string]string)
+	}
+	session.deliveryRoutes[key] = source
+}
+
+func promoteDeliveryRoute(candidates []deliveryReportCandidate, source string) []deliveryReportCandidate {
+	if source == "" || len(candidates) < 2 {
+		return candidates
+	}
+	for index, candidate := range candidates {
+		if candidate.source != source {
+			continue
+		}
+		promoted := make([]deliveryReportCandidate, 0, len(candidates))
+		promoted = append(promoted, candidate)
+		promoted = append(promoted, candidates[:index]...)
+		return append(promoted, candidates[index+1:]...)
+	}
+	return candidates
+}
+
+func (session *Session) deliveryReportTargets(request *sipRequest, originating string) []deliveryReportCandidate {
+	var candidates []deliveryReportCandidate
+	add := func(uri, source string) {
+		uri = strings.TrimSpace(uri)
+		if uri == "" {
+			return
+		}
+		for _, existing := range candidates {
+			if strings.EqualFold(existing.uri, uri) {
+				return
+			}
+		}
+		candidates = append(candidates, deliveryReportCandidate{uri: uri, source: source})
+	}
+	asserted := firstURI(request.value("P-Asserted-Identity"))
+	// 1. P-Asserted-Identity, when it names a user: TS 24.341 5.3.2.4 answers
+	//    the IP-SM-GW that delivered the message.
+	if usableDeliveryTarget(asserted) {
+		add(asserted, "p_asserted_identity")
+	}
+	// 2. The RP-OA of the inbound RP-DATA is the service centre; routing to it
+	//    mirrors the mobile-originated path (tel:+<SMSC>).
+	session.mu.Lock()
+	identitySMSC := session.request.Identity.SMSC
+	session.mu.Unlock()
+	serviceCentre := normalizeE164(originating)
+	switch {
+	case serviceCentre != "":
+		add("tel:"+serviceCentre, "rp_originating")
+	case normalizeE164(identitySMSC) != "":
+		serviceCentre = normalizeE164(identitySMSC)
+		add("tel:"+serviceCentre, "identity_smsc")
+	case session.provider != nil && normalizeE164(session.provider.config.SMSCenter) != "":
+		serviceCentre = normalizeE164(session.provider.config.SMSCenter)
+		add("tel:"+serviceCentre, "config_smsc")
+	}
+	// 3. The asserted hostname, as-is and carrying the service centre as user
+	//    part, to reach the instance that delivered this message.
+	if asserted != "" && !usableDeliveryTarget(asserted) {
+		add(asserted, "asserted_host")
+		if host := sipHost(asserted); host != "" && serviceCentre != "" {
+			add("sip:"+serviceCentre+"@"+host, "service_centre_at_asserted_host")
+		}
+	}
+	// 4. Last resort: From, only when nothing above named an address.
+	if len(candidates) == 0 {
+		add(firstURI(request.value("From")), "from")
+	}
+	return candidates
+}
+
+func usableDeliveryTarget(target string) bool {
+	target = strings.TrimSpace(target)
+	lower := strings.ToLower(target)
+	if strings.HasPrefix(lower, "tel:") {
+		return strings.TrimSpace(target[4:]) != ""
+	}
+	if !strings.HasPrefix(lower, "sip:") && !strings.HasPrefix(lower, "sips:") {
+		return false
+	}
+	rest := target[strings.IndexByte(target, ':')+1:]
+	if separator := strings.IndexAny(rest, ";?"); separator >= 0 {
+		rest = rest[:separator]
+	}
+	at := strings.IndexByte(rest, '@')
+	return at > 0 && strings.TrimSpace(rest[:at]) != ""
+}
+
+func sipHost(uri string) string {
+	uri = strings.TrimSpace(uri)
+	lower := strings.ToLower(uri)
+	if !strings.HasPrefix(lower, "sip:") && !strings.HasPrefix(lower, "sips:") {
+		return ""
+	}
+	rest := uri[strings.IndexByte(uri, ':')+1:]
+	if separator := strings.IndexAny(rest, ";?"); separator >= 0 {
+		rest = rest[:separator]
+	}
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		rest = rest[at+1:]
+	}
+	if port := strings.LastIndexByte(rest, ':'); port >= 0 && !strings.Contains(rest, "]") {
+		rest = rest[:port]
+	}
+	return strings.TrimSpace(rest)
+}
+
+// decodeRPAddress decodes a TS 24.011 8.2.5.1 RP address (TON/NPI octet then
+// BCD digits); 001 in the type-of-number field means international.
+func decodeRPAddress(data []byte) string {
+	if len(data) < 2 {
+		return ""
+	}
+	toa := data[0]
+	digits := make([]byte, 0, (len(data)-1)*2)
+	for _, octet := range data[1:] {
+		low := octet & 0x0f
+		if low == 0x0f {
+			break
+		}
+		if low > 0x09 {
+			return ""
+		}
+		digits = append(digits, '0'+low)
+		high := octet >> 4
+		if high == 0x0f {
+			break
+		}
+		if high > 0x09 {
+			return ""
+		}
+		digits = append(digits, '0'+high)
+	}
+	if len(digits) == 0 {
+		return ""
+	}
+	if toa&0x70 == 0x10 {
+		return "+" + string(digits)
+	}
+	return string(digits)
 }
 
 // resolveSMSCenter returns the numeric service centre for RP messages and
@@ -1366,6 +1561,8 @@ type rpMessage struct {
 	messageType byte
 	reference   byte
 	cause       byte
+	// originating is the RP-OA (service centre) of a network-to-MS RP-DATA.
+	originating string
 	tpdu        []byte
 }
 
@@ -1386,6 +1583,11 @@ func parseRPDU(data []byte) (rpMessage, error) {
 		index++
 		if length > len(data)-index {
 			return rpMessage{}, errors.New("ims: RP-DATA address length is invalid")
+		}
+		// The first address of a network-to-MS RP-DATA is the RP-OA (service
+		// centre); a delivery report can route back to it.
+		if count == 0 {
+			result.originating = decodeRPAddress(data[index : index+length])
 		}
 		index += length
 	}

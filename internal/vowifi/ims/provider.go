@@ -677,6 +677,8 @@ type Session struct {
 	smsMu                sync.Mutex
 	nextRPReference      byte
 	smsSubmitMu          sync.Mutex
+	deliveryRoutesMu     sync.Mutex
+	deliveryRoutes       map[string]string
 	smsPSIMu             sync.Mutex
 	smsPSIRead           bool
 	smsPSINotProvisioned bool
