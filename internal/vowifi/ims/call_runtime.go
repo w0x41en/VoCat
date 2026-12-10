@@ -16,6 +16,8 @@ import (
 var (
 	ErrCallNotFound = errors.New("ims: call not found")
 	ErrCallState    = errors.New("ims: call is not in the required state")
+
+	errNoPRACKAnswer = errors.New("ims: PRACK omitted the SDP answer to the reliable provisional offer")
 )
 
 const terminalCallRetention = 30 * time.Second
@@ -48,6 +50,19 @@ type imsCall struct {
 	// mediaRoute is the peer whose tunnel route mediaRelease holds.
 	mediaRoute   string
 	mediaRelease func()
+
+	// Incoming INVITE server transaction state. lastResponse is replayed to a
+	// retransmitted INVITE; prackDone/ackDone are open while a reliable 18x
+	// or a 2xx still waits for its PRACK/ACK; sdpAnswered records that the
+	// offer/answer exchange already completed in a reliable 18x or its PRACK.
+	inviteCSeq     uint32
+	lastResponse   []byte
+	reliableRSeq   uint32
+	reliableOffer  bool
+	sdpAnswered    bool
+	prackDone      chan struct{}
+	ackDone        chan struct{}
+	retransmitStop context.CancelFunc
 }
 
 func (session *Session) Calls() []vowifi.Call {
@@ -259,7 +274,10 @@ func (session *Session) watchOutgoingCall(call *imsCall, key sipTransactionKey) 
 	}
 }
 
-func (session *Session) AnswerCall(_ context.Context, id string) (vowifi.Call, error) {
+func (session *Session) AnswerCall(ctx context.Context, id string) (vowifi.Call, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	session.callMu.Lock()
 	call := session.calls[id]
 	if call == nil {
@@ -270,26 +288,70 @@ func (session *Session) AnswerCall(_ context.Context, id string) (vowifi.Call, e
 		session.callMu.Unlock()
 		return vowifi.Call{}, ErrCallState
 	}
-	request, respond := call.invite, call.respond
+	waitPRACK := call.prackDone
 	session.callMu.Unlock()
-	response, err := buildSIPResponseWithBody(
-		request,
-		200,
-		session.fromTag,
-		call.media.answerSDP(session.localMediaIP()),
-		session.dialogContactHeader(),
-	)
+	if waitPRACK != nil {
+		// RFC 3262: the 2xx must not overtake the PRACK of the reliable 18x
+		// that carried the SDP; the caller usually PRACKs within a second.
+		timer := time.NewTimer(prackAnswerWait)
+		select {
+		case <-waitPRACK:
+		case <-ctx.Done():
+			timer.Stop()
+			return vowifi.Call{}, ctx.Err()
+		case <-timer.C:
+			return vowifi.Call{}, ErrCallState
+		}
+		timer.Stop()
+	}
+	session.callMu.Lock()
+	if session.calls[id] != call || call.terminated || call.public.State != "ringing" || call.prackDone != nil {
+		session.callMu.Unlock()
+		return vowifi.Call{}, ErrCallState
+	}
+	request, respond := call.invite, call.respond
+	answered := call.sdpAnswered
+	session.callMu.Unlock()
+	var body []byte
+	if !answered {
+		// With no offer in the INVITE, answerSDP yields our offer and the ACK
+		// carries the answer.
+		body = call.media.answerSDP(session.localMediaIP())
+	}
+	response, err := buildSIPResponseWithBody(request, 200, session.fromTag, body, session.incomingDialogHeaders()...)
 	if err != nil {
 		return vowifi.Call{}, err
 	}
+	session.callMu.Lock()
+	call.lastResponse = response
+	call.ackDone = make(chan struct{})
+	session.callMu.Unlock()
 	if err := respond(response); err != nil {
 		return vowifi.Call{}, err
 	}
+	session.retransmitIncoming(call, response, respond, true, func() {
+		// RFC 3261 13.3.1.4: no ACK for the 2xx ends the dialog with BYE.
+		byeContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = session.sendDialogRequest(byeContext, call, "BYE")
+		session.finishCall(id, "failed", 0, "SIP ACK for the 200 OK never arrived")
+	})
 	session.setCallState(id, "active")
 	session.startSessionTimer(call, request.value("Session-Expires"))
 	if call.media.ready() {
 		session.startCallMedia(call)
 		session.setCallMediaReady(id)
+	}
+	if session.provider != nil && session.provider.config.Logger != nil {
+		session.provider.config.Logger.Info("IMS incoming call answered",
+			"category", "call",
+			"device_id", session.request.DeviceID,
+			"call_id", id,
+			"codec", call.media.Codec(),
+			"media_ready", call.media.ready(),
+			"sdp_in_200", len(body) > 0,
+			"record_routes", len(request.values("Record-Route")),
+		)
 	}
 	session.callMu.Lock()
 	result := call.public
@@ -347,9 +409,30 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 		}
 		session.callMu.Lock()
 		existing := session.calls[callID]
+		var replay []byte
+		retransmitted := existing != nil && isRetransmittedInvite(request, existing)
+		if retransmitted {
+			replay = append([]byte(nil), existing.lastResponse...)
+		}
 		session.callMu.Unlock()
-		if existing != nil && existing.public.State == "active" {
-			return session.handleDialogOffer(request, respond, existing)
+		if retransmitted {
+			if len(replay) > 0 {
+				_ = respond(replay)
+			}
+			return true
+		}
+		if existing != nil {
+			if existing.public.State == "active" {
+				return session.handleDialogOffer(request, respond, existing)
+			}
+			if response, err := buildSIPResponseWithBody(request, 491, session.fromTag, nil); err == nil {
+				_ = respond(response)
+			}
+			return true
+		}
+		inviteCSeq, inviteMethod, cseqErr := cseqNumber(request.value("CSeq"))
+		if cseqErr != nil || inviteMethod != "INVITE" {
+			return true
 		}
 		number := identityNumber(request.value("From"))
 		target := headerURI(request.value("Contact"))
@@ -376,7 +459,7 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 			public: vowifi.Call{ID: callID, Number: number, Direction: "incoming", State: "ringing", StartedAt: time.Now().UTC()},
 			callID: callID, target: target, inviteTarget: request.URI, from: request.value("To") + ";tag=" + session.fromTag,
 			to: request.value("From"), invite: request, respond: respond, routes: request.values("Record-Route"), media: media,
-			pracked: make(map[string]bool),
+			pracked: make(map[string]bool), inviteCSeq: inviteCSeq,
 		}
 		session.callMu.Lock()
 		session.calls[callID] = call
@@ -387,6 +470,10 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 				"device_id", session.request.DeviceID,
 				"caller", call.public.Number,
 				"call_id", call.public.ID,
+				"sdp_bytes", len(request.Body),
+				"require", safeSIPDiagnostic(request.value("Require")),
+				"record_routes", len(request.values("Record-Route")),
+				"codec", media.Codec(),
 			)
 		}
 		if session.provider != nil && session.provider.config.OnIncomingCall != nil {
@@ -408,17 +495,10 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 				_ = session.provider.config.OnIncomingCall(ctx, receivedCall)
 			}()
 		}
-		response, err := buildSIPResponseWithBody(request, 180, session.fromTag, nil)
-		if err == nil {
-			_ = respond(response)
-		}
+		session.sendIncomingProvisional(call, request, respond)
 		return true
 	case "PRACK":
-		response, err := buildSIPResponseWithBody(request, 200, session.fromTag, nil)
-		if err == nil {
-			_ = respond(response)
-		}
-		return true
+		return session.handleIncomingPRACK(request, respond)
 	case "UPDATE":
 		callID := strings.TrimSpace(request.value("Call-ID"))
 		session.callMu.Lock()
@@ -432,6 +512,10 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 		callID := strings.TrimSpace(request.value("Call-ID"))
 		session.callMu.Lock()
 		call := session.calls[callID]
+		if call != nil && call.ackDone != nil {
+			close(call.ackDone)
+			call.ackDone = nil
+		}
 		session.callMu.Unlock()
 		if call != nil && call.media != nil && !call.media.ready() && len(request.Body) > 0 {
 			if err := call.media.configureRemote(request.Body); err != nil {
@@ -457,6 +541,9 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 		if request.Method == "CANCEL" {
 			if call.invite != nil && call.respond != nil {
 				if terminated, buildErr := buildSIPResponseWithBody(call.invite, 487, session.fromTag, nil); buildErr == nil {
+					session.callMu.Lock()
+					call.lastResponse = terminated
+					session.callMu.Unlock()
 					_ = call.respond(terminated)
 				}
 			}
@@ -751,7 +838,11 @@ func (session *Session) localMediaIP() net.IP {
 }
 
 func buildSIPResponseWithBody(request *sipRequest, status int, tag string, body []byte, extraHeaders ...string) ([]byte, error) {
-	reasons := map[int]string{180: "Ringing", 200: "OK", 486: "Busy Here", 487: "Request Terminated", 488: "Not Acceptable Here"}
+	reasons := map[int]string{
+		180: "Ringing", 183: "Session Progress", 200: "OK",
+		481: "Call/Transaction Does Not Exist", 486: "Busy Here", 487: "Request Terminated",
+		488: "Not Acceptable Here", 491: "Request Pending", 500: "Server Internal Error",
+	}
 	reason := reasons[status]
 	if reason == "" {
 		return nil, errors.New("ims: unsupported call response status")
@@ -768,6 +859,14 @@ func buildSIPResponseWithBody(request *sipRequest, status int, tag string, body 
 	lines := []string{fmt.Sprintf("SIP/2.0 %d %s", status, reason)}
 	for _, value := range via {
 		lines = append(lines, "Via: "+value)
+	}
+	if request.Method == "INVITE" && status > 100 && status < 300 {
+		// RFC 3261 12.1.1: a dialog-forming response copies the Record-Route
+		// set, or the CSCFs that record-routed drop the answer and the caller
+		// lands in voicemail.
+		for _, value := range request.values("Record-Route") {
+			lines = append(lines, "Record-Route: "+value)
+		}
 	}
 	lines = append(lines, "From: "+from, "To: "+to, "Call-ID: "+callID, "CSeq: "+cseq)
 	for _, header := range extraHeaders {
@@ -939,6 +1038,14 @@ func (session *Session) finishCall(id, state string, code int, reason string) {
 	if call := session.calls[id]; call != nil {
 		media = call.media
 		release, call.mediaRelease, call.mediaRoute = call.mediaRelease, nil, ""
+		if call.retransmitStop != nil {
+			call.retransmitStop()
+			call.retransmitStop = nil
+		}
+		if call.prackDone != nil {
+			close(call.prackDone) // wakes an AnswerCall waiting for PRACK
+			call.prackDone = nil
+		}
 		call.public.State = state
 		if code != 0 {
 			call.public.SIPCode = code
