@@ -284,6 +284,11 @@ type SMSSubmitPart struct {
 	Accepted         bool      `json:"accepted"`
 	SubmittedAt      time.Time `json:"submittedAt"`
 	SubmissionStatus string    `json:"submissionStatus"`
+	// RPCause is the TS 24.011 8.2.5.4 cause of an RP-ERROR answer and
+	// TPFailureCause the TS 23.040 9.2.3.22 TP-FCS of the SMS-SUBMIT-REPORT
+	// it may carry. Both are zero when the network sent no such value.
+	RPCause        int `json:"rpCause,omitempty"`
+	TPFailureCause int `json:"tpFailureCause,omitempty"`
 }
 
 // SMSSubmitResult proves acceptance by the IMS SIP endpoint. It does not

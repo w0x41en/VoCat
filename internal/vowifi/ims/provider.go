@@ -676,6 +676,9 @@ type Session struct {
 	inboundConnections map[net.Conn]struct{}
 	smsMu              sync.Mutex
 	nextRPReference    byte
+	smsSubmitMu        sync.Mutex
+	smsSubmit          map[byte]*smsSubmitTransaction
+	smsTR1M            time.Duration
 	callMu             sync.Mutex
 	calls              map[string]*imsCall
 	ussiMu             sync.Mutex

@@ -461,7 +461,7 @@ func (s *Server) writeIMSSMSSendResult(
 		writeError(w, http.StatusBadGateway, "ims_sms_submission_failed", sendErr.Error())
 		return
 	}
-	extra, _ := json.Marshal(map[string]any{
+	extraFields := map[string]any{
 		"transport":          "ims",
 		"encoding":           result.Encoding,
 		"parts_total":        result.PartsTotal,
@@ -472,7 +472,21 @@ func (s *Server) writeIMSSMSSendResult(
 		"part_results":       result.PartResults,
 		"delivery_confirmed": result.DeliveryConfirmed,
 		"submission_status":  result.SubmissionStatus,
-	})
+	}
+	if sendErr != nil {
+		// The error is the only record of why IMS refused the submission once
+		// the HTTP response is gone, so keep it with the message.
+		extraFields["error"] = sendErr.Error()
+		s.logger.Warn(
+			"IMS SMS submission failed after IMS interaction",
+			"device_id", deviceID,
+			"parts_attempted", result.PartsAttempted,
+			"parts_accepted", result.PartsAccepted,
+			"submission_status", result.SubmissionStatus,
+			"error", sendErr,
+		)
+	}
+	extra, _ := json.Marshal(extraFields)
 	identity := smsIdentityFromSnapshot(entry.Snapshot)
 	if s.vowifi != nil {
 		if state, stateErr := s.vowifi.State(deviceID); stateErr == nil {

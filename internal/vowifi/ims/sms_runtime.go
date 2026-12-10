@@ -518,6 +518,13 @@ func (session *Session) processSMSMessage(request *sipRequest) {
 		session.sendLoggedDeliveryReport(request, buildRPError(reference, 95), "rp_error")
 		return
 	}
+	if rpdu.messageType == 3 || rpdu.messageType == 5 { // RP-ACK / RP-ERROR, network to MS.
+		matched := session.queueSMSSubmitReport(request, rpdu)
+		session.logInboundSMS(slog.LevelInfo, "IMS SMS submit report received", request,
+			"stage", "rpdu", "rp_message_type", int(rpdu.messageType),
+			"rp_reference", int(rpdu.reference), "rp_cause", int(rpdu.cause), "matched", matched)
+		return
+	}
 	if rpdu.messageType != 1 { // RP-DATA, network to MS.
 		session.logInboundSMS(slog.LevelInfo, "IMS inbound SMS control message received", request,
 			"stage", "rpdu", "payload_source", payloadSource,
@@ -1070,6 +1077,11 @@ func (session *Session) SendSMS(ctx context.Context, request vowifi.SMSSubmitReq
 			return result, buildErr
 		}
 		result.PartsAttempted++
+		transaction, registerErr := session.registerSMSSubmit(reference)
+		if registerErr != nil {
+			result.SubmissionStatus = "failed"
+			return result, registerErr
+		}
 		response, sendErr := session.sendSIPMessage(ctx, psi, rpdu, "")
 		partResult := vowifi.SMSSubmitPart{
 			Part: part.Part, Total: part.Total, Reference: int(reference), SubmittedAt: time.Now().UTC(),
@@ -1078,10 +1090,39 @@ func (session *Session) SendSMS(ctx context.Context, request vowifi.SMSSubmitReq
 			partResult.SIPCode = response.StatusCode
 		}
 		if sendErr == nil && response.StatusCode >= 200 && response.StatusCode < 300 {
+			session.bindSMSSubmitCallID(transaction, response.value("Call-ID"))
+			report, reportErr := session.waitSMSSubmitReport(ctx, transaction)
+			session.unregisterSMSSubmit(reference, transaction)
+			switch {
+			case reportErr == nil && report.messageType == 5:
+				failureCause := submitReportFailureCause(report.tpdu)
+				partResult.SubmissionStatus = "rejected_by_ims"
+				partResult.RPCause = int(report.cause)
+				partResult.TPFailureCause = int(failureCause)
+				result.PartResults = append(result.PartResults, partResult)
+				result.SubmissionStatus = "rejected"
+				session.logOutboundSMS(slog.LevelWarn, "IMS SMS submission rejected by the service centre",
+					"stage", "rp_error", "part", part.Part, "total", part.Total,
+					"rp_reference", int(reference), "rp_cause", int(report.cause),
+					"tp_failure_cause", int(failureCause))
+				if failureCause != 0 {
+					return result, fmt.Errorf("%w: RP-ERROR cause %d, TP-FCS 0x%02X",
+						ErrSMSRejected, report.cause, failureCause)
+				}
+				return result, fmt.Errorf("%w: RP-ERROR cause %d", ErrSMSRejected, report.cause)
+			case reportErr != nil:
+				// The SIP leg succeeded; some cores never relay the RP-ACK, and a
+				// cancelled wait does not unsend the part. Keep the IMS
+				// acceptance; the loop's context check stops further parts.
+				session.logOutboundSMS(slog.LevelWarn, "IMS SMS submit report did not arrive",
+					"stage", "rp_ack", "part", part.Part, "rp_reference", int(reference),
+					"error", reportErr)
+			}
 			partResult.Accepted = true
 			partResult.SubmissionStatus = "accepted_by_ims"
 			result.PartsAccepted++
 		} else {
+			session.unregisterSMSSubmit(reference, transaction)
 			partResult.SubmissionStatus = "rejected_by_ims"
 		}
 		result.PartResults = append(result.PartResults, partResult)
@@ -1151,6 +1192,13 @@ func (session *Session) logOutboundSMS(level slog.Level, message string, attribu
 func (session *Session) allocateRPReference() byte {
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	for attempts := 0; attempts < 256; attempts++ {
+		value := session.nextRPReference
+		session.nextRPReference++
+		if !session.rpReferenceActive(value) {
+			return value
+		}
+	}
 	value := session.nextRPReference
 	session.nextRPReference++
 	return value
@@ -1296,6 +1344,7 @@ func runtimeSecurityHeaders(active bool, verifyValue string) []string {
 type rpMessage struct {
 	messageType byte
 	reference   byte
+	cause       byte
 	tpdu        []byte
 }
 
@@ -1305,7 +1354,7 @@ func parseRPDU(data []byte) (rpMessage, error) {
 	}
 	result := rpMessage{messageType: data[0] & 0x07, reference: data[1]}
 	if result.messageType != 1 {
-		return result, nil
+		return parseRPReport(data, result)
 	}
 	index := 2
 	for count := 0; count < 2; count++ {
