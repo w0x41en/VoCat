@@ -5,6 +5,12 @@
  * 富文本片段（嵌套链接/代码块的说明框）不走字典，在组件里按语言分支渲染。
  */
 export const EN_DICT: Record<string, string> = {
+  "仍然删除？删除通知会保存在本地和 eUICC 中，可稍后在通知列表中重发。": "Delete anyway? The delete notification is kept locally and on the eUICC and can be resent from the notification list.",
+  "运营商服务器不可达": "Operator server unreachable",
+  "仍然删除": "Delete anyway",
+  "Profile 未删除": "Profile not deleted",
+  "Profile 已删除，但删除通知未送达运营商，可在通知列表中重发": "Profile deleted, but the operator did not receive the delete notification; resend it from the notification list",
+  "运营商已确认删除通知": "operator acknowledged the delete notification",
   "混音": "Mixed",
   "分轨（左对方 / 右本机）": "Split (left: remote / right: local)",
   "录音": "Recording",

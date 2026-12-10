@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowSyncRegular, PowerRegular, WarningRegular } from "@fluentui/react-icons";
-import { api, apiMessage } from "../../api";
+import { ApiError, api, apiMessage } from "../../api";
 import { Button, confirmDialog, message } from "../ui";
 import { readEventStream, useShowSensitive } from "./shared";
 import { EsimLoadingHero } from "./EsimLoadingHero";
@@ -320,16 +320,50 @@ export function DeviceEsimTab({ deviceId, deviceImei, isActive, deviceOnline, re
     if (!deleteTarget) return;
     const { iccid, aidHex } = deleteTarget;
     setDeletingIccid(iccid);
+    const request = (force: boolean) => {
+      const query = new URLSearchParams();
+      if (aidHex) query.set("aid_hex", aidHex);
+      if (force) query.set("force", "true");
+      const suffix = query.toString();
+      return api<{
+        warning?: string;
+        notification?: "none" | "delivered" | "pending";
+        spaceDelta?: { bytes?: number; direction?: string };
+      }>(`/devices/${deviceId}/esim/profiles/${encodeURIComponent(iccid)}${suffix ? `?${suffix}` : ""}`, { method: "DELETE" });
+    };
     try {
-      const res = await api<{ warning?: string; spaceDelta?: { bytes?: number; direction?: string } }>(
-        `/devices/${deviceId}/esim/profiles/${encodeURIComponent(iccid)}${aidHex ? `?aid_hex=${encodeURIComponent(aidHex)}` : ""}`,
-        { method: "DELETE" },
-      );
+      let res;
+      try {
+        res = await request(false);
+      } catch (e) {
+        // The card signs the delete notification only while deleting, so the
+        // server first checks the operator's SM-DP+ is reachable and keeps the
+        // profile when it is not. Deleting anyway is the user's call.
+        if (!(e instanceof ApiError) || e.code !== "esim_delete_notification_unreachable") throw e;
+        const force = await confirmDialog(
+          <div className="space-y-2">
+            <p className="break-all">{apiMessage(e)}</p>
+            <p>{t("仍然删除？删除通知会保存在本地和 eUICC 中，可稍后在通知列表中重发。")}</p>
+          </div>,
+          t("运营商服务器不可达"),
+          { type: "danger", confirmText: t("仍然删除"), confirmVariant: "danger" },
+        );
+        if (!force) {
+          message.info(t("Profile 未删除"));
+          return;
+        }
+        res = await request(true);
+      }
       showSpaceNotice(aidHex, res?.spaceDelta);
-      if (res?.warning) message.warning(res.warning);
+      if (res?.notification === "pending") {
+        message.error(res.warning || t("Profile 已删除，但删除通知未送达运营商，可在通知列表中重发"), 8000);
+        void openNotifications();
+      } else if (res?.warning) message.warning(res.warning);
       else {
         const s = spaceDeltaText(res?.spaceDelta);
-        message.success(s ? tf("Profile 删除成功，{s}", { s }) : t("Profile 删除成功"));
+        const notified = res?.notification === "delivered" ? t("运营商已确认删除通知") : "";
+        const detail = [s, notified].filter(Boolean).join("，");
+        message.success(detail ? tf("Profile 删除成功，{s}", { s: detail }) : t("Profile 删除成功"));
       }
       setDeleteTarget(null);
       await loadOverview(true);
@@ -339,7 +373,7 @@ export function DeviceEsimTab({ deviceId, deviceImei, isActive, deviceOnline, re
     } finally {
       setDeletingIccid(null);
     }
-  }, [deviceId, deleteTarget, loadOverview, showSpaceNotice, notifyProfileChanged]);
+  }, [deviceId, deleteTarget, loadOverview, showSpaceNotice, notifyProfileChanged, openNotifications, t]);
   const download = useCallback(async () => {
     const { smdp, matchingId, confirmationCode, aidHex } = formRef.current;
     const aid = aidHex || selectDefaultAid(chipRef.current, "");

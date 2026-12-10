@@ -371,45 +371,82 @@ func (channel *euiccChannel) archiveNotifications(ctx context.Context, listed []
 	return stored, errors.Join(failures...)
 }
 
-// deliverPendingNotifications sends each receiver's notifications oldest first.
-// A failed item stops sending to that receiver so a later sequence number can
-// never overtake it and make the older notification stale, but the later
-// items are still read and kept locally so nothing exists only on the eUICC.
-func (channel *euiccChannel) deliverPendingNotifications(ctx context.Context) error {
+// notificationOutcome is what happened to one retained notification during a
+// delivery pass. Stored reports whether its signed body is in the local
+// journal; Err is nil only when the receiver acknowledged it.
+type notificationOutcome struct {
+	Notification EsimNotification
+	Stored       bool
+	Err          error
+}
+
+// deliverNotificationsWhere sends each selected notification oldest first per
+// receiver. A failed item stops sending to that receiver so a later sequence
+// number can never overtake it and make the older notification stale, but the
+// later items are still read and kept locally so nothing exists only on the
+// eUICC.
+func (channel *euiccChannel) deliverNotificationsWhere(ctx context.Context, selected func(EsimNotification) bool) ([]notificationOutcome, error) {
 	notifications, err := channel.listNotifications(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	blockedAddresses := make(map[string]bool)
-	var failures []error
+	blockedAddresses := make(map[string]error)
+	var outcomes []notificationOutcome
 	for _, notification := range notifications {
+		if !selected(notification) {
+			continue
+		}
+		outcome := notificationOutcome{Notification: notification}
 		pending, retrieveErr := channel.retrieveNotifications(ctx, &notification.SequenceNumber)
-		var candidate *EsimNotification
 		if retrieveErr == nil {
 			retrieveErr = fmt.Errorf("esim: notification %d was not returned by eUICC", notification.SequenceNumber)
-			for index := range pending {
-				if pending[index].SequenceNumber == notification.SequenceNumber {
-					candidate = &pending[index]
+			for _, candidate := range pending {
+				if candidate.SequenceNumber == notification.SequenceNumber {
+					outcome.Notification = candidate
+					if channel.journal != nil {
+						_ = channel.journal.keep(ctx, candidate)
+						outcome.Stored = channel.journal.holds(ctx, candidate)
+					}
 					retrieveErr = nil
 					break
 				}
 			}
 		}
-		if candidate != nil && channel.journal != nil {
-			_ = channel.journal.keep(ctx, *candidate)
+		switch {
+		case retrieveErr != nil:
+			outcome.Err = retrieveErr
+		case blockedAddresses[notification.Address] != nil:
+			outcome.Err = fmt.Errorf("waiting for an earlier notification to %s: %w",
+				notification.Address, blockedAddresses[notification.Address])
+		default:
+			outcome.Err = channel.sendRetainedNotification(ctx, outcome.Notification)
 		}
-		if blockedAddresses[notification.Address] {
-			continue
+		if outcome.Err != nil && blockedAddresses[notification.Address] == nil {
+			blockedAddresses[notification.Address] = outcome.Err
 		}
-		if retrieveErr == nil {
-			retrieveErr = channel.sendRetainedNotification(ctx, *candidate)
-		}
-		if retrieveErr != nil {
-			blockedAddresses[notification.Address] = true
-			failures = append(failures, fmt.Errorf("notification %d to %s: %w", notification.SequenceNumber, notification.Address, retrieveErr))
+		outcomes = append(outcomes, outcome)
+	}
+	return outcomes, nil
+}
+
+func notificationOutcomesError(outcomes []notificationOutcome) error {
+	var failures []error
+	for _, outcome := range outcomes {
+		if outcome.Err != nil {
+			failures = append(failures, fmt.Errorf("notification %d to %s: %w",
+				outcome.Notification.SequenceNumber, outcome.Notification.Address, outcome.Err))
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// deliverPendingNotifications sends every retained notification.
+func (channel *euiccChannel) deliverPendingNotifications(ctx context.Context) error {
+	outcomes, err := channel.deliverNotificationsWhere(ctx, func(EsimNotification) bool { return true })
+	if err != nil {
+		return err
+	}
+	return notificationOutcomesError(outcomes)
 }
 
 // archiveChannelNotifications copies every card notification without a local

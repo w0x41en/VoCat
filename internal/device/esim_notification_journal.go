@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -175,4 +176,108 @@ func (notification *EsimNotification) applyRecord(record EsimNotificationRecord)
 		deliveredAt := record.DeliveredAt
 		notification.DeliveredAt = &deliveredAt
 	}
+}
+
+// buildProfileNotificationConfigRequest asks for one profile's
+// notificationConfigurationInfo: BF2D { A0 { 5A <ICCID> } 5C { 5A B6 } }.
+// GetProfilesInfo leaves that field out unless the tag list names it.
+func buildProfileNotificationConfigRequest(iccid string) ([]byte, error) {
+	bcd, err := encodeICCID(strings.TrimSpace(iccid))
+	if err != nil {
+		return nil, err
+	}
+	return derConstruct(0xBF2D,
+		derConstruct(0xA0, derEncode(0x5A, bcd)),
+		derEncode(0x5C, []byte{0x5A, 0xB6}),
+	), nil
+}
+
+// notificationEventSet reports whether a NotificationEvent bit string names
+// the given operation. Bits 3 and 6 are the local and RPM delete events.
+func notificationEventSet(bitString []byte, bits ...int) bool {
+	if len(bitString) < 2 || bitString[0] > 7 {
+		return false
+	}
+	bitCount := (len(bitString)-1)*8 - int(bitString[0])
+	for _, bit := range bits {
+		if bit < bitCount && bitString[1+bit/8]&(0x80>>uint(bit%8)) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// parseDeleteNotificationReceivers returns the receivers the profile names
+// for its delete notification. found is false when the response carries no
+// ProfileInfo for this ICCID.
+func parseDeleteNotificationReceivers(payload []byte, iccid string) (addresses []string, found bool, err error) {
+	roots := derParse(payload)
+	if len(roots) != 1 || roots[0].tag != 0xBF2D {
+		return nil, false, fmt.Errorf("esim: unexpected GetProfilesInfo response %X", payload)
+	}
+	if result := derValue(roots[0].children, 0x81); len(result) == 1 {
+		return nil, false, fmt.Errorf("esim: eUICC rejected GetProfilesInfo (result %d)", result[0])
+	}
+	iccid = strings.TrimSpace(iccid)
+	for _, record := range derFindAll(roots, 0xE3) {
+		if decodeICCID(derValue(record.children, 0x5A)) != iccid {
+			continue
+		}
+		found = true
+		seen := make(map[string]bool)
+		for _, config := range derFindAll(record.children, 0xB6) {
+			for _, entry := range config.children {
+				event := derValue(entry.children, 0x03)
+				if event == nil {
+					event = derValue(entry.children, 0x80)
+				}
+				address := derValue(entry.children, 0x0C)
+				if address == nil {
+					address = derValue(entry.children, 0x81)
+				}
+				name := strings.TrimSpace(string(address))
+				if name != "" && !seen[name] && notificationEventSet(event, 3, 6) {
+					seen[name] = true
+					addresses = append(addresses, name)
+				}
+			}
+		}
+		return addresses, true, nil
+	}
+	return nil, false, nil
+}
+
+func (channel *euiccChannel) deleteNotificationReceivers(ctx context.Context, iccid string) ([]string, bool, error) {
+	request, err := buildProfileNotificationConfigRequest(iccid)
+	if err != nil {
+		return nil, false, err
+	}
+	payload, err := channel.es10(ctx, request)
+	if err != nil {
+		return nil, false, err
+	}
+	return parseDeleteNotificationReceivers(payload, iccid)
+}
+
+// probeNotificationReceiver checks that the SM-DP+ answers HTTPS at all. Any
+// HTTP status proves DNS, routing and TLS work; only a transport failure
+// counts as unreachable. Tests replace it.
+var probeNotificationReceiver = func(ctx context.Context, address string) error {
+	client, err := newES9PClient(ctx, address)
+	if err != nil {
+		return err
+	}
+	probeContext, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(probeContext, http.MethodGet, client.endpoint.String()+"/", nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("User-Agent", "gsma-rsp-lpad")
+	response, err := client.http.Do(request)
+	if err != nil {
+		return err
+	}
+	_ = response.Body.Close()
+	return nil
 }

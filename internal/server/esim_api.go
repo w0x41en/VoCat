@@ -25,6 +25,12 @@ type esimNotificationController interface {
 	ESIMRetryNotification(context.Context, string, string, uint64) error
 }
 
+// esimDeleteOptionsController deletes with the notification pre-flight; force
+// skips only the receiver reachability check.
+type esimDeleteOptionsController interface {
+	ESIMDeleteProfileWithOptions(context.Context, string, string, string, device.EsimDeleteOptions) (*device.EsimDeleteResult, error)
+}
+
 // handleESIM routes every /devices/{id}/esim* path.
 func (s *Server) handleESIM(w http.ResponseWriter, r *http.Request, rest []string, physicalID string, physicalPresent bool, configuredIDs ...string) bool {
 	configuredID := physicalID
@@ -825,7 +831,25 @@ func (s *Server) handleEsimDelete(w http.ResponseWriter, r *http.Request, physic
 		writeError(w, http.StatusBadRequest, "invalid_request", "iccid is required")
 		return
 	}
-	result, err := s.devices.ESIMDeleteProfile(r.Context(), physicalID, iccid, r.URL.Query().Get("aid_hex"))
+	aidHex := r.URL.Query().Get("aid_hex")
+	force, _ := strconv.ParseBool(r.URL.Query().Get("force"))
+	var result *device.EsimDeleteResult
+	var err error
+	if controller, ok := s.devices.(esimDeleteOptionsController); ok {
+		result, err = controller.ESIMDeleteProfileWithOptions(r.Context(), physicalID, iccid, aidHex, device.EsimDeleteOptions{Force: force})
+	} else {
+		result, err = s.devices.ESIMDeleteProfile(r.Context(), physicalID, iccid, aidHex)
+	}
+	if errors.Is(err, device.ErrESIMDeleteNotificationArchive) {
+		writeError(w, http.StatusConflict, "esim_delete_notification_unarchivable",
+			"删除通知无法保存到本地，Profile 未删除："+err.Error())
+		return
+	}
+	if errors.Is(err, device.ErrESIMDeleteNotificationPreflight) {
+		writeError(w, http.StatusConflict, "esim_delete_notification_unreachable",
+			"运营商通知服务器当前无法确认可达，Profile 未删除："+err.Error())
+		return
+	}
 	if err != nil {
 		s.writeDeviceError(w, err)
 		return
@@ -836,9 +860,11 @@ func (s *Server) handleEsimDelete(w http.ResponseWriter, r *http.Request, physic
 		}
 	}
 	data := map[string]any{
-		"status":     "deleted",
-		"iccid":      iccid,
-		"spaceDelta": map[string]any{"direction": "reclaimed", "bytes": result.SpaceDelta},
+		"status":             "deleted",
+		"iccid":              iccid,
+		"spaceDelta":         map[string]any{"direction": "reclaimed", "bytes": result.SpaceDelta},
+		"notification":       result.Notification,
+		"notificationStored": result.NotificationStored,
 	}
 	if result.Warning != "" {
 		data["warning"] = result.Warning
