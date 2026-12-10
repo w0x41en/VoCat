@@ -52,7 +52,7 @@ export function EsimNotificationsModal({ open, loading, items, retryingSeq, expo
   const { t } = useI18n();
   const sorted = [...items].sort(byDeliveryThenSequence);
   return (
-    <Modal open={open} onClose={onClose} title={t("通知记录")} width="max-w-[min(500px,80vw)]" className="glass-modal">
+    <Modal open={open} onClose={onClose} title={t("通知记录")}>
       <div className="mb-3 flex items-center justify-between gap-3 text-xs text-gray-400">
         <span>{t("所有通知都会保存在本地，已送达的也可以再次发送")}</span>
         <a
