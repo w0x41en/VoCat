@@ -37,6 +37,12 @@ type Config struct {
 	// conservative sizes for low-MTU outer paths. Nil disables it.
 	MTUCompatibility func(context.Context) bool
 	Logger           *slog.Logger
+	// ChildSALifetime is how long this end keeps a CHILD_SA before rekeying it
+	// in place with CREATE_CHILD_SA (default 50 min, negative disables).
+	// IKESALifetime does the same for the IKE SA (default 4 h). Both apply only
+	// to data planes that can rekey; the ePDG may rekey sooner on its own.
+	ChildSALifetime time.Duration
+	IKESALifetime   time.Duration
 }
 
 type Provider struct {
@@ -318,10 +324,13 @@ func (provider *Provider) start(ctx context.Context, request vowifi.TunnelReques
 			_ = sendIKESADelete(
 				cleanupContext,
 				transport,
-				ikeSuite,
-				keys,
-				initiatorSPI,
-				responseHeader.ResponderSPI,
+				&ikeSA{
+					suite:             ikeSuite,
+					keys:              keys,
+					spii:              initiatorSPI,
+					spir:              responseHeader.ResponderSPI,
+					originalInitiator: true,
+				},
 				cleanupMessageID,
 			)
 		}
@@ -643,7 +652,32 @@ func (provider *Provider) start(ctx context.Context, request vowifi.TunnelReques
 		ESPEncryption:    encryptionName,
 		ESPIntegrity:     integrityName,
 	}
+	relay.setLogger(provider.config.Logger, name)
+	relay.setChildSPIs(childInboundSPI, childOutboundSPI)
+	var manager *childSAManager
+	if rekeyer, ok := installed.(ChildSARekeyer); ok {
+		manager = &childSAManager{
+			relay:      relay,
+			handle:     rekeyer,
+			suite:      ikeSuite,
+			skd:        append([]byte(nil), keys.SKd...),
+			transforms: append([]transform(nil), childProposals[0].Transforms...),
+			espSuite:   childSuite,
+			tsi:        payload{Type: payloadTSi, Body: append([]byte(nil), finalTSi.Body...)},
+			tsr:        payload{Type: payloadTSr, Body: append([]byte(nil), finalTSr.Body...)},
+			dhGroup:    ikeSuite.DHID,
+			random:     provider.config.Random,
+			logger:     provider.config.Logger,
+			name:       name,
+			inbound:    childInboundSPI,
+			outbound:   childOutboundSPI,
+			retiring:   make(map[uint32]uint32),
+		}
+		relay.setChildHandler(manager)
+	}
 	session := &Session{
+		logger:   provider.config.Logger,
+		children: manager,
 		evidence: evidence,
 		network: NetworkEvidence{
 			LocalIPv4:     ipString(network.LocalIPv4),
@@ -656,6 +690,10 @@ func (provider *Provider) start(ctx context.Context, request vowifi.TunnelReques
 		relay:     relay,
 		transport: transport,
 	}
+	session.startRekeyMonitor(
+		rekeyLifetime(provider.config.ChildSALifetime, defaultChildSALifetime),
+		rekeyLifetime(provider.config.IKESALifetime, defaultIKESALifetime),
+	)
 	closeTransport = false
 	return session, nil
 }
@@ -1078,6 +1116,14 @@ type Session struct {
 	relay     *sessionRelay
 	transport datagramTransport
 	closed    bool
+
+	logger   *slog.Logger
+	children *childSAManager
+	// failures merges data-plane failures with rekey failures while the
+	// rekey monitor runs; nil means Failures forwards the data plane's.
+	failures    chan error
+	monitorStop chan struct{}
+	monitorDone chan struct{}
 }
 
 // AllowMediaPeer forwards to the Child SA data plane when it can route an
@@ -1116,6 +1162,9 @@ func (session *Session) Network() NetworkEvidence {
 func (session *Session) Failures() <-chan error {
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if session.failures != nil {
+		return session.failures
+	}
 	if notifier, ok := session.child.(DataplaneFailureNotifier); ok {
 		return notifier.Failures()
 	}
@@ -1123,6 +1172,7 @@ func (session *Session) Failures() <-chan error {
 }
 
 func (session *Session) Close(ctx context.Context) error {
+	session.stopRekeyMonitor()
 	session.mu.Lock()
 	if session.closed {
 		session.mu.Unlock()

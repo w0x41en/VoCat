@@ -14,6 +14,7 @@ const (
 
 	exchangeIKEInit       = 34
 	exchangeIKEAuth       = 35
+	exchangeCreateChildSA = 36
 	exchangeInformational = 37
 
 	flagInitiator = 0x08
@@ -68,7 +69,11 @@ const (
 	notifyNoProposal             = 14
 )
 
-const notifyAuthenticationFailed = 24
+const (
+	notifyAuthenticationFailed = 24
+	notifyInvalidSyntax        = 7
+	notifyNoAdditionalSAs      = 35
+)
 
 var (
 	errMalformedPacket   = errors.New("ike: malformed packet")

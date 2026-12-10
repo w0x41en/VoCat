@@ -101,6 +101,47 @@ func deriveIKEKeys(
 	initiatorSPI [8]byte,
 	responderSPI [8]byte,
 ) (ikeKeys, error) {
+	nonceKey := append(append([]byte(nil), initiatorNonce...), responderNonce...)
+	skeyseed, err := prf(suite, nonceKey, sharedSecret)
+	if err != nil {
+		return ikeKeys{}, err
+	}
+	return expandIKEKeys(suite, skeyseed, initiatorNonce, responderNonce, initiatorSPI, responderSPI)
+}
+
+// deriveRekeyedIKEKeys derives the keys of an IKE SA created by rekeying
+// another (RFC 7296 Section 2.18): SKEYSEED = prf(SK_d (old), g^ir (new) |
+// Ni | Nr) under the old SA's PRF, then the Section 2.14 expansion under the
+// new SA's suite. Initiator means the initiator of the rekey exchange.
+func deriveRekeyedIKEKeys(
+	oldSuite negotiatedSuite,
+	oldSKd []byte,
+	suite negotiatedSuite,
+	sharedSecret []byte,
+	initiatorNonce []byte,
+	responderNonce []byte,
+	initiatorSPI [8]byte,
+	responderSPI [8]byte,
+) (ikeKeys, error) {
+	data := make([]byte, 0, len(sharedSecret)+len(initiatorNonce)+len(responderNonce))
+	data = append(data, sharedSecret...)
+	data = append(data, initiatorNonce...)
+	data = append(data, responderNonce...)
+	skeyseed, err := prf(oldSuite, oldSKd, data)
+	if err != nil {
+		return ikeKeys{}, err
+	}
+	return expandIKEKeys(suite, skeyseed, initiatorNonce, responderNonce, initiatorSPI, responderSPI)
+}
+
+func expandIKEKeys(
+	suite negotiatedSuite,
+	skeyseed []byte,
+	initiatorNonce []byte,
+	responderNonce []byte,
+	initiatorSPI [8]byte,
+	responderSPI [8]byte,
+) (ikeKeys, error) {
 	_, preferredLength, err := suite.prf()
 	if err != nil {
 		return ikeKeys{}, err
@@ -110,11 +151,6 @@ func deriveIKEKeys(
 		return ikeKeys{}, err
 	}
 	integrityLength, _, err := suite.integrityLengths()
-	if err != nil {
-		return ikeKeys{}, err
-	}
-	nonceKey := append(append([]byte(nil), initiatorNonce...), responderNonce...)
-	skeyseed, err := prf(suite, nonceKey, sharedSecret)
 	if err != nil {
 		return ikeKeys{}, err
 	}

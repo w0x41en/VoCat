@@ -32,9 +32,21 @@ var (
 // espTunnel protects complete IPv4 or IPv6 packets using an IKEv2 CHILD_SA.
 // It deliberately implements only the negotiated suites offered by this
 // package: AES-CBC with HMAC-SHA1-96 or HMAC-SHA2-256-128 and no ESN.
+//
+// A CHILD_SA rekey (RFC 7296 Section 1.3.3) replaces both directions without
+// interrupting traffic: the new inbound SA is accepted as soon as it exists,
+// the SA it replaces keeps decrypting packets still in flight until the old
+// pair is deleted, and the outbound direction moves to the new SA either at
+// once (when this end initiated the rekey) or on the first packet the peer
+// protects with it (when the peer did, and may not yet hold the response).
 type espTunnel struct {
+	mu       sync.RWMutex
 	outbound *espDirection
 	inbound  *espDirection
+	// retiring holds replaced inbound SAs, keyed by SPI, until their DELETE.
+	retiring map[uint32]*espDirection
+	// pendingOutbound replaces outbound once inbound carries a valid packet.
+	pendingOutbound *espDirection
 
 	initiatorSelectors []trafficSelector
 	responderSelectors []trafficSelector
@@ -169,21 +181,39 @@ func (tunnel *espTunnel) seal(innerPacket []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errESPPolicyDrop, err)
 	}
-	if !packetAllowed(
-		metadata,
-		tunnel.initiatorSelectors,
-		tunnel.responderSelectors,
-	) {
+	tunnel.mu.RLock()
+	outbound := tunnel.outbound
+	initiatorSelectors := tunnel.initiatorSelectors
+	responderSelectors := tunnel.responderSelectors
+	tunnel.mu.RUnlock()
+	if !packetAllowed(metadata, initiatorSelectors, responderSelectors) {
 		return nil, fmt.Errorf("%w: outbound packet is outside negotiated traffic selectors", errESPPolicyDrop)
 	}
-	return tunnel.outbound.seal(innerPacket, metadata.nextHeader)
+	return outbound.seal(innerPacket, metadata.nextHeader)
 }
 
 func (tunnel *espTunnel) open(packet []byte) ([]byte, error) {
 	if tunnel == nil {
 		return nil, errors.New("ike: nil ESP tunnel")
 	}
-	return tunnel.inbound.open(packet, func(innerPacket []byte, nextHeader uint8) error {
+	if len(packet) < espHeaderLength {
+		return nil, errors.New("ike: ESP packet is truncated")
+	}
+	spi := binary.BigEndian.Uint32(packet[0:4])
+	tunnel.mu.RLock()
+	direction := tunnel.inbound
+	current := direction.spi == spi
+	if !current {
+		direction = tunnel.retiring[spi]
+	}
+	promote := current && tunnel.pendingOutbound != nil
+	initiatorSelectors := tunnel.initiatorSelectors
+	responderSelectors := tunnel.responderSelectors
+	tunnel.mu.RUnlock()
+	if direction == nil {
+		return nil, errors.New("ike: ESP packet has an unexpected SPI")
+	}
+	innerPacket, err := direction.open(packet, func(innerPacket []byte, nextHeader uint8) error {
 		metadata, err := parseInnerPacket(innerPacket)
 		if err != nil {
 			return err
@@ -191,15 +221,66 @@ func (tunnel *espTunnel) open(packet []byte) ([]byte, error) {
 		if metadata.nextHeader != nextHeader {
 			return errors.New("ike: ESP trailer does not match the inner IP version")
 		}
-		if !packetAllowed(
-			metadata,
-			tunnel.responderSelectors,
-			tunnel.initiatorSelectors,
-		) {
+		if !packetAllowed(metadata, responderSelectors, initiatorSelectors) {
 			return errors.New("ike: inbound packet is outside negotiated traffic selectors")
 		}
 		return nil
 	})
+	if err == nil && promote {
+		// The peer protected a packet with the SA it asked for, so it holds
+		// the CREATE_CHILD_SA response and can decrypt the new outbound SA.
+		tunnel.activateOutbound(spi)
+	}
+	return innerPacket, err
+}
+
+// rekey installs the SA pair a CREATE_CHILD_SA exchange produced. The replaced
+// inbound SA keeps accepting packets until retire removes it.
+func (tunnel *espTunnel) rekey(config ChildSAConfig, outboundNow bool, randomSource io.Reader) error {
+	if randomSource == nil {
+		randomSource = rand.Reader
+	}
+	next, err := newESPTunnel(config, randomSource)
+	if err != nil {
+		return err
+	}
+	tunnel.mu.Lock()
+	defer tunnel.mu.Unlock()
+	if next.inbound.spi == tunnel.inbound.spi || tunnel.retiring[next.inbound.spi] != nil {
+		return errors.New("ike: rekeyed inbound SPI is already in use")
+	}
+	if tunnel.retiring == nil {
+		tunnel.retiring = make(map[uint32]*espDirection)
+	}
+	tunnel.retiring[tunnel.inbound.spi] = tunnel.inbound
+	tunnel.inbound = next.inbound
+	if outboundNow {
+		tunnel.outbound = next.outbound
+		tunnel.pendingOutbound = nil
+	} else {
+		tunnel.pendingOutbound = next.outbound
+	}
+	tunnel.initiatorSelectors = next.initiatorSelectors
+	tunnel.responderSelectors = next.responderSelectors
+	return nil
+}
+
+// activateOutbound moves outbound traffic to a pending rekeyed SA, provided
+// the inbound SA it was installed with is still the current one.
+func (tunnel *espTunnel) activateOutbound(inboundSPI uint32) {
+	tunnel.mu.Lock()
+	defer tunnel.mu.Unlock()
+	if tunnel.pendingOutbound != nil && tunnel.inbound.spi == inboundSPI {
+		tunnel.outbound = tunnel.pendingOutbound
+		tunnel.pendingOutbound = nil
+	}
+}
+
+// retire stops accepting a replaced inbound SA once its pair was deleted.
+func (tunnel *espTunnel) retire(inboundSPI uint32) {
+	tunnel.mu.Lock()
+	defer tunnel.mu.Unlock()
+	delete(tunnel.retiring, inboundSPI)
 }
 
 func (direction *espDirection) seal(innerPacket []byte, nextHeader uint8) ([]byte, error) {

@@ -304,6 +304,32 @@ type ChildSAInstaller interface {
 	Install(context.Context, ChildSAConfig) (ChildSAHandle, error)
 }
 
+// ChildSARekey is the SA pair a CREATE_CHILD_SA rekey negotiated for an
+// installed CHILD_SA. Addresses, routes and the TUN stay as installed.
+type ChildSARekey struct {
+	InboundSPI         uint32
+	OutboundSPI        uint32
+	Encryption         string
+	Integrity          string
+	InboundEncKey      []byte
+	InboundAuthKey     []byte
+	OutboundEncKey     []byte
+	OutboundAuthKey    []byte
+	InitiatorSelectors []trafficSelector
+	ResponderSelectors []trafficSelector
+	// OutboundNow moves outbound traffic at once. Otherwise it moves on the
+	// first valid inbound packet of the new SA, or ActivateChildSAOutbound.
+	OutboundNow bool
+}
+
+// ChildSARekeyer is implemented by a CHILD_SA handle that can replace its SA
+// pair in place. A handle without it is torn down when the lifetime ends.
+type ChildSARekeyer interface {
+	RekeyChildSA(ChildSARekey) error
+	ActivateChildSAOutbound(inboundSPI uint32)
+	RetireChildSA(inboundSPI uint32)
+}
+
 func deriveChildSAKeys(
 	ikeSuite negotiatedSuite,
 	childSuite espSuite,

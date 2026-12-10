@@ -833,6 +833,33 @@ func (handle *linuxUserspaceHandle) fail(err error) {
 	handle.cancelRun()
 }
 
+func (handle *linuxUserspaceHandle) RekeyChildSA(rekey ChildSARekey) error {
+	config := cloneChildSAConfig(handle.config)
+	config.InboundSPI = rekey.InboundSPI
+	config.OutboundSPI = rekey.OutboundSPI
+	config.Encryption = rekey.Encryption
+	config.Integrity = rekey.Integrity
+	config.InboundEncKey = rekey.InboundEncKey
+	config.InboundAuthKey = rekey.InboundAuthKey
+	config.OutboundEncKey = rekey.OutboundEncKey
+	config.OutboundAuthKey = rekey.OutboundAuthKey
+	// The routes installed for the TUN follow the original selectors, so a
+	// rekey that does not restate them keeps enforcing the same ones.
+	if len(rekey.InitiatorSelectors) > 0 && len(rekey.ResponderSelectors) > 0 {
+		config.InitiatorSelectors = rekey.InitiatorSelectors
+		config.ResponderSelectors = rekey.ResponderSelectors
+	}
+	return handle.tunnel.rekey(config, rekey.OutboundNow, nil)
+}
+
+func (handle *linuxUserspaceHandle) ActivateChildSAOutbound(inboundSPI uint32) {
+	handle.tunnel.activateOutbound(inboundSPI)
+}
+
+func (handle *linuxUserspaceHandle) RetireChildSA(inboundSPI uint32) {
+	handle.tunnel.retire(inboundSPI)
+}
+
 func (handle *linuxUserspaceHandle) Failures() <-chan error {
 	return handle.failures
 }
@@ -1008,3 +1035,4 @@ var _ ChildSAHandle = (*linuxUserspaceHandle)(nil)
 var _ DataplaneEvidence = (*linuxUserspaceHandle)(nil)
 var _ DataplaneFailureNotifier = (*linuxUserspaceHandle)(nil)
 var _ vowifi.TunnelPeerRouter = (*linuxUserspaceHandle)(nil)
+var _ ChildSARekeyer = (*linuxUserspaceHandle)(nil)
