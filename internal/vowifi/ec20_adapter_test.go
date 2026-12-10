@@ -984,6 +984,10 @@ func TestEC20ReadSMSCenterPSINoCacheAndLocks(t *testing.T) {
 		if gotCtx != ctx || id != "device" {
 			t.Fatal("context or trimmed device ID not forwarded")
 		}
+		if command == `AT+CRSM=176,28472,0,0,0,,"3F007FFF"` {
+			// A modem that cannot read EF_UST still reads the record.
+			return modem.Response{Final: "ERROR"}, nil
+		}
 		if command != `AT+CRSM=178,28645,1,4,0,,"3F007F10"` {
 			t.Fatalf("unexpected command %q", command)
 		}
@@ -1150,7 +1154,14 @@ func TestEC20ReadSMSCenterPSITranscript(t *testing.T) {
 	const uri = "sip:smsc.ims.mnc001.mcc001.3gppnetwork.org;lr=1"
 	record := append([]byte{0x80, byte(len(uri))}, []byte(uri)...)
 	record = append(record, bytes.Repeat([]byte{0xff}, 125-len(record))...)
+	// EF_UST with services 12 and 91 available.
+	ust := make([]byte, 12)
+	ust[1] |= 1 << 3
+	ust[11] |= 1 << 2
 	transcript := &ec20Transcript{t: t, steps: []ec20TranscriptStep{{
+		command: `AT+CRSM=176,28472,0,0,0,,"3F007FFF"`,
+		lines:   []string{`+CRSM: 144,0,"` + hex.EncodeToString(ust) + `"`},
+	}, {
 		command: `AT+CRSM=178,28645,1,4,0,,"3F007F10"`,
 		lines:   []string{`+CRSM: 144,0,"` + hex.EncodeToString(record) + `"`},
 	}}}
@@ -1163,4 +1174,21 @@ func TestEC20ReadSMSCenterPSITranscript(t *testing.T) {
 		t.Fatalf("got %q, %v; want %q", got, err, uri)
 	}
 	transcript.assertDone()
+}
+
+func TestReadSMSCenterPSIOverCRSMHonoursUST(t *testing.T) {
+	var commands []string
+	execute := func(_ context.Context, _ string, command string) (modem.Response, error) {
+		commands = append(commands, command)
+		// Service 12 present, 91 absent.
+		ust := make([]byte, 12)
+		ust[1] |= 1 << 3
+		return modem.Response{Final: "OK", Lines: []string{`+CRSM: 144,0,"` + hex.EncodeToString(ust) + `"`}}, nil
+	}
+	if _, err := ReadSMSCenterPSIOverCRSM(context.Background(), "device", execute); !errors.Is(err, ErrSMSCenterPSINotProvisioned) {
+		t.Fatalf("err = %v, want ErrSMSCenterPSINotProvisioned", err)
+	}
+	if len(commands) != 1 {
+		t.Fatalf("commands = %q, want only the EF_UST read", commands)
+	}
 }

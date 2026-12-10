@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"time"
@@ -47,13 +48,19 @@ const (
 )
 
 var (
-	ErrAlreadyEnabled            = errors.New("vowifi: already enabled")
-	ErrNotRunning                = errors.New("vowifi: not running")
-	ErrRetryRequiresFailure      = errors.New("vowifi: retry requires failed state")
-	ErrInvalidIdentity           = errors.New("vowifi: invalid SIM identity")
-	ErrTunnelNotEstablished      = errors.New("vowifi: tunnel is not established")
-	ErrIMSNotRegistered          = errors.New("vowifi: IMS is not registered")
-	ErrSMSNotReady               = errors.New("vowifi: SMS over IMS is not ready")
+	ErrAlreadyEnabled       = errors.New("vowifi: already enabled")
+	ErrNotRunning           = errors.New("vowifi: not running")
+	ErrRetryRequiresFailure = errors.New("vowifi: retry requires failed state")
+	ErrInvalidIdentity      = errors.New("vowifi: invalid SIM identity")
+	ErrTunnelNotEstablished = errors.New("vowifi: tunnel is not established")
+	ErrIMSNotRegistered     = errors.New("vowifi: IMS is not registered")
+	ErrSMSNotReady          = errors.New("vowifi: SMS over IMS is not ready")
+	// ErrSMSCenterPSINotProvisioned means EF_UST lacks service 12 or 91, so the
+	// card provisions no SM-SC PSI (TS 31.102 4.5.9).
+	ErrSMSCenterPSINotProvisioned = errors.New("vowifi: SIM does not provision an SM-SC PSI")
+	// ErrSMSMemoryPSIUnavailable means an RP-SMMA was skipped because no usable
+	// EF_PSISMSC route exists; ordinary submissions still use the numeric SMSC.
+	ErrSMSMemoryPSIUnavailable   = errors.New("vowifi: SMS memory notice requires a usable EF_PSISMSC route")
 	ErrUSSINotReady              = errors.New("vowifi: USSI over IMS is not ready")
 	ErrUSSISessionNotFound       = errors.New("vowifi: USSI session not found or already closed")
 	ErrEAPAuthenticationRejected = errors.New("vowifi: EAP-AKA authentication rejected")
@@ -436,6 +443,15 @@ type SMSSender interface {
 	SendSMS(context.Context, SMSSubmitRequest) (SMSSubmitResult, error)
 }
 
+// SMSMemoryNotifier is an optional capability of a registered IMS session. It
+// sends the TS 24.011 RP-SMMA "memory available" notification, which makes the
+// HLR/HSS alert every service centre holding messages for the subscriber. Some
+// IMS cores never raise that alert on registration alone, so without it a
+// message queued while the UE was unreachable waits for the next fresh MT SMS.
+type SMSMemoryNotifier interface {
+	NotifySMSMemoryAvailable(context.Context) error
+}
+
 // USSISender is an optional capability of a registered IMS session. Unlike SMS
 // it does not require the +g.3gpp.smsip contact to be confirmed — USSI rides
 // directly on a SIP MESSAGE with application/vnd.3gpp.ussd (TS 24.390).
@@ -514,6 +530,9 @@ type Options struct {
 	AllowMissingResponderAUTH bool
 	AllowIMSWithoutSMS        bool
 	CleanupTimeout            time.Duration
+	// Logger receives background runtime outcomes such as the RP-SMMA notice;
+	// nil uses slog.Default.
+	Logger *slog.Logger
 }
 
 func (options Options) validate() error {

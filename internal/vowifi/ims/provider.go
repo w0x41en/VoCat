@@ -652,37 +652,42 @@ type Session struct {
 	mtuCompatibility  bool
 	udpRegisterBudget int
 
-	callID             string
-	fromTag            string
-	instanceID         string
-	pani               string
-	paniResolved       bool
-	cseq               uint32
-	auth               *authenticationState
-	securityProposal   securityProposal
-	securityAgreement  securityAgreement
-	securityActive     bool
-	ipsecHandle        IPSecSAHandle
-	protectedTCP       *net.TCPListener
-	protectedUDP       *net.UDPConn
-	failures           chan error
-	failureOnce        sync.Once
-	writeMu            sync.Mutex
-	transactionsMu     sync.Mutex
-	transactions       map[sipTransactionKey]chan *sipResponse
-	runtimeStarted     bool
-	receiveDone        sync.WaitGroup
-	inboundMu          sync.Mutex
-	inboundConnections map[net.Conn]struct{}
-	smsMu              sync.Mutex
-	nextRPReference    byte
-	smsSubmitMu        sync.Mutex
-	smsSubmit          map[byte]*smsSubmitTransaction
-	smsTR1M            time.Duration
-	callMu             sync.Mutex
-	calls              map[string]*imsCall
-	ussiMu             sync.Mutex
-	ussiDialogs        map[string]*ussiDialog
+	callID               string
+	fromTag              string
+	instanceID           string
+	pani                 string
+	paniResolved         bool
+	cseq                 uint32
+	auth                 *authenticationState
+	securityProposal     securityProposal
+	securityAgreement    securityAgreement
+	securityActive       bool
+	ipsecHandle          IPSecSAHandle
+	protectedTCP         *net.TCPListener
+	protectedUDP         *net.UDPConn
+	failures             chan error
+	failureOnce          sync.Once
+	writeMu              sync.Mutex
+	transactionsMu       sync.Mutex
+	transactions         map[sipTransactionKey]chan *sipResponse
+	runtimeStarted       bool
+	receiveDone          sync.WaitGroup
+	inboundMu            sync.Mutex
+	inboundConnections   map[net.Conn]struct{}
+	smsMu                sync.Mutex
+	nextRPReference      byte
+	smsSubmitMu          sync.Mutex
+	smsPSIMu             sync.Mutex
+	smsPSIRead           bool
+	smsPSINotProvisioned bool
+	smsPSI               string
+	smsPSIError          error
+	smsSubmit            map[byte]*smsSubmitTransaction
+	smsTR1M              time.Duration
+	callMu               sync.Mutex
+	calls                map[string]*imsCall
+	ussiMu               sync.Mutex
+	ussiDialogs          map[string]*ussiDialog
 
 	// REGISTER presentation is independent from the legacy dialog instance.
 	instanceUUID           string

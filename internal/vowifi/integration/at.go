@@ -128,6 +128,12 @@ func (mapper ATMapper) ReadSMSCenter(ctx context.Context, configuredID string) (
 	return "", errors.New("modem returned no valid SMS service-centre address")
 }
 
+// ReadSMSCenterPSI reads EF_PSISMSC through the companion AT port, so native
+// QMI devices can route SMS over IMS by the card's SM-SC PSI too.
+func (mapper ATMapper) ReadSMSCenterPSI(ctx context.Context, configuredID string) (string, error) {
+	return vowifi.ReadSMSCenterPSIOverCRSM(ctx, configuredID, mapper.ExecuteAT)
+}
+
 // ReadSIMMetadata reuses the device manager's per-ICCID EF cache. VoWiFi
 // identity discovery therefore gains Android-style SPN/GID MVNO selectors
 // without issuing duplicate APDUs on every reconnect.

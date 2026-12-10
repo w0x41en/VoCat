@@ -981,6 +981,44 @@ func (session *Session) sendDeliveryReport(request *sipRequest, report []byte) e
 	return nil
 }
 
+// resolveSMSCenter returns the numeric service centre for RP messages and
+// where it came from, caching a value read from the card for the session.
+func (session *Session) resolveSMSCenter(ctx context.Context) (string, string, error) {
+	session.mu.Lock()
+	smsc := strings.TrimSpace(session.request.Identity.SMSC)
+	session.mu.Unlock()
+	smscSource := "sim"
+	if smsc == "" {
+		smscSource = "sim_reader"
+		reader, ok := session.provider.aka.(smsCenterReader)
+		var readErr error
+		if ok {
+			smsc, readErr = reader.ReadSMSCenter(ctx, session.request.DeviceID)
+		}
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+			return "", "", readErr
+		}
+		if strings.TrimSpace(smsc) == "" {
+			smsc = smsCenterForIdentity(session.provider.config, session.request.Identity)
+			smscSource = "plmn_fallback"
+		}
+		if strings.TrimSpace(smsc) == "" {
+			smsc = session.provider.config.SMSCenter
+			smscSource = "configured_fallback"
+		}
+		if strings.TrimSpace(smsc) == "" {
+			return "", "", errors.Join(ErrSMSCUnavailable, readErr)
+		}
+		session.mu.Lock()
+		session.request.Identity.SMSC = smsc
+		session.mu.Unlock()
+	}
+	return smsc, smscSource, nil
+}
+
 func (session *Session) SendSMS(ctx context.Context, request vowifi.SMSSubmitRequest) (vowifi.SMSSubmitResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -996,36 +1034,10 @@ func (session *Session) SendSMS(ctx context.Context, request vowifi.SMSSubmitReq
 		session.mu.Unlock()
 		return vowifi.SMSSubmitResult{}, vowifi.ErrSMSNotReady
 	}
-	smsc := strings.TrimSpace(session.request.Identity.SMSC)
 	session.mu.Unlock()
-	smscSource := "sim"
-	if smsc == "" {
-		smscSource = "sim_reader"
-		reader, ok := session.provider.aka.(smsCenterReader)
-		var readErr error
-		if ok {
-			smsc, readErr = reader.ReadSMSCenter(ctx, session.request.DeviceID)
-		}
-		if err := ctx.Err(); err != nil {
-			return vowifi.SMSSubmitResult{}, err
-		}
-		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
-			return vowifi.SMSSubmitResult{}, readErr
-		}
-		if strings.TrimSpace(smsc) == "" {
-			smsc = smsCenterForIdentity(session.provider.config, session.request.Identity)
-			smscSource = "plmn_fallback"
-		}
-		if strings.TrimSpace(smsc) == "" {
-			smsc = session.provider.config.SMSCenter
-			smscSource = "configured_fallback"
-		}
-		if strings.TrimSpace(smsc) == "" {
-			return vowifi.SMSSubmitResult{}, errors.Join(ErrSMSCUnavailable, readErr)
-		}
-		session.mu.Lock()
-		session.request.Identity.SMSC = smsc
-		session.mu.Unlock()
+	smsc, smscSource, err := session.resolveSMSCenter(ctx)
+	if err != nil {
+		return vowifi.SMSSubmitResult{}, err
 	}
 	parts, err := device.PrepareSMSSubmitTPDUs(request.Recipient, request.Text)
 	if err != nil {
@@ -1083,6 +1095,15 @@ func (session *Session) SendSMS(ctx context.Context, request vowifi.SMSSubmitReq
 			return result, registerErr
 		}
 		response, sendErr := session.sendSIPMessage(ctx, psi, rpdu, "")
+		if telTarget := "tel:" + normalizeE164(smsc); sendErr == nil && psi != telTarget &&
+			(response == nil || response.StatusCode < 200 || response.StatusCode >= 300) {
+			// A SIP rejection never reached the service centre, so the same RP
+			// reference can be resubmitted by number. Stop using a card PSI the
+			// network does not route for the rest of this session.
+			session.rejectSMSPSI(response)
+			psi = telTarget
+			response, sendErr = session.sendSIPMessage(ctx, psi, rpdu, "")
+		}
 		partResult := vowifi.SMSSubmitPart{
 			Part: part.Part, Total: part.Total, Reference: int(reference), SubmittedAt: time.Now().UTC(),
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"sync"
@@ -415,7 +416,54 @@ func (orchestrator *Orchestrator) Enable(ctx context.Context) (State, error) {
 		state.LastErrorClass = ""
 		state.CleanupErrors = nil
 	})
+	orchestrator.announceSMSMemoryAvailable(runtimeContext, ims)
 	return orchestrator.State(), nil
+}
+
+// smsMemoryNoticeTimeout bounds one RP-SMMA exchange: the SIP transaction plus
+// the TR1M wait for the RP-ACK.
+const smsMemoryNoticeTimeout = 90 * time.Second
+
+// announceSMSMemoryAvailable tells the network, once per registration, that the
+// UE can take SMS again, in the background so SMS readiness is not delayed.
+func (orchestrator *Orchestrator) announceSMSMemoryAvailable(runtimeContext context.Context, session IMSSession) {
+	notifier, ok := session.(SMSMemoryNotifier)
+	if !ok {
+		return
+	}
+	logger := orchestrator.options.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	deviceID := orchestrator.options.DeviceID
+	go func() {
+		ctx, cancel := context.WithTimeout(runtimeContext, smsMemoryNoticeTimeout)
+		defer cancel()
+		err := notifier.NotifySMSMemoryAvailable(ctx)
+		if logger == nil {
+			return
+		}
+		switch {
+		case errors.Is(err, ErrSMSCenterPSINotProvisioned):
+			logger.Info("VoWiFi SMS memory-available notice skipped: SIM has no provisioned PSI route",
+				"category", "sms", "event", "ims_sms_memory_available",
+				"device_id", deviceID, "outcome", "skipped",
+				"reason", "sim_psi_not_provisioned")
+		case errors.Is(err, ErrSMSMemoryPSIUnavailable):
+			logger.Info("VoWiFi SMS memory-available notice skipped: no usable PSI route",
+				"category", "sms", "event", "ims_sms_memory_available",
+				"device_id", deviceID, "outcome", "skipped",
+				"reason", "sim_psi_unavailable", "error", err.Error())
+		case err != nil:
+			logger.Warn("VoWiFi SMS memory-available notice failed",
+				"category", "sms", "event", "ims_sms_memory_available",
+				"device_id", deviceID, "error", err.Error())
+		default:
+			logger.Info("VoWiFi SMS memory-available notice acknowledged",
+				"category", "sms", "event", "ims_sms_memory_available",
+				"device_id", deviceID)
+		}
+	}()
 }
 
 // Disable is idempotent. It interrupts setup when necessary and closes IMS,

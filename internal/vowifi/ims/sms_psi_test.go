@@ -301,6 +301,10 @@ func TestSMSPSISendUsesSIMTargetPreservesRPDU(t *testing.T) {
 	session.mu.Lock()
 	session.nextRPReference = selected.Body[1]
 	session.mu.Unlock()
+	// The PSI is read once per session; simulate a session that read none.
+	session.smsPSIMu.Lock()
+	session.smsPSIRead = false
+	session.smsPSIMu.Unlock()
 	fallback := smsPSITestSubmit(t, session, seen)
 	if fallback.URI != "tel:"+smsPSITestCenter || fallback.value("To") != "<tel:"+smsPSITestCenter+">" {
 		t.Fatalf("fallback target = %q / %q", fallback.URI, fallback.value("To"))

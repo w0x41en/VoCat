@@ -84,6 +84,17 @@ func (adapter *NativeQMIAdapter) ReadSMSCenter(ctx context.Context, deviceID str
 	return reader.ReadSMSCenter(ctx, deviceID)
 }
 
+// ReadSMSCenterPSI reads the card's SM-SC PSI when the controller can.
+func (adapter *NativeQMIAdapter) ReadSMSCenterPSI(ctx context.Context, deviceID string) (string, error) {
+	reader, ok := adapter.controller.(interface {
+		ReadSMSCenterPSI(context.Context, string) (string, error)
+	})
+	if !ok {
+		return "", errors.New("vocat: native QMI controller does not expose an SM-SC PSI reader")
+	}
+	return reader.ReadSMSCenterPSI(ctx, deviceID)
+}
+
 func (adapter *NativeQMIAdapter) binding(identity SIMIdentity) (nativeQMIBinding, error) {
 	adapter.mu.Lock()
 	binding, ok := adapter.bindings[strings.TrimSpace(identity.ICCID)]

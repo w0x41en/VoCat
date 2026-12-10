@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"vocat/internal/modem"
 )
 
 // ReadSMSCenterPSI reads record 1 of EF_PSISMSC (6FE5) under DF_TELECOM.
@@ -27,7 +29,29 @@ func (adapter *atModemAdapter) ReadSMSCenterPSI(ctx context.Context, deviceID st
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	response, err := adapter.execute(ctx, deviceID, `AT+CRSM=178,28645,1,4,0,,"3F007F10"`)
+	return ReadSMSCenterPSIOverCRSM(ctx, deviceID, adapter.execute)
+}
+
+// ReadSMSCenterPSIOverCRSM reads EF_PSISMSC through AT+CRSM. EF_UST is read
+// first: when it reads and lacks service 12 or 91 the card provisions no PSI
+// and ErrSMSCenterPSINotProvisioned is returned without touching the file.
+// A modem that cannot read EF_UST keeps reading the record as before.
+func ReadSMSCenterPSIOverCRSM(
+	ctx context.Context,
+	deviceID string,
+	execute func(context.Context, string, string) (modem.Response, error),
+) (string, error) {
+	if ust, err := execute(ctx, deviceID, `AT+CRSM=176,28472,0,0,0,,"3F007FFF"`); err == nil &&
+		strings.TrimSpace(ust.Final) == "OK" {
+		if table, dataErr := parseCRSMData(ust); dataErr == nil && len(table) > 0 &&
+			(!usimServiceAvailable(table, 12) || !usimServiceAvailable(table, 91)) {
+			return "", ErrSMSCenterPSINotProvisioned
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	response, err := execute(ctx, deviceID, `AT+CRSM=178,28645,1,4,0,,"3F007F10"`)
 	if err != nil {
 		return "", fmt.Errorf("vocat: read SMS center PSI: %w", err)
 	}
@@ -77,4 +101,10 @@ func parseEC20SMSCenterPSIRecord(record []byte) (string, error) {
 		}
 	}
 	return string(value), nil
+}
+
+// usimServiceAvailable reports whether EF_UST marks a service number (1-based)
+// as available.
+func usimServiceAvailable(ust []byte, service int) bool {
+	return service > 0 && (service-1)/8 < len(ust) && ust[(service-1)/8]&(1<<uint((service-1)%8)) != 0
 }

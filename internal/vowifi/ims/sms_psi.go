@@ -3,9 +3,12 @@ package ims
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"strings"
+
+	"vocat/internal/vowifi"
 )
 
 // smsCenterPSIReader is optional: older AKA adapters retain numeric SMSC routing.
@@ -14,6 +17,11 @@ type smsCenterPSIReader interface {
 	ReadSMSCenterPSI(context.Context, string) (string, error)
 }
 
+// smsTarget returns the Request-URI for an MS-originated RP message: the SM-SC
+// PSI the card provisions in EF_PSISMSC (TS 24.341 5.3.1.2), else a tel URI
+// built from the numeric service centre. The card value is read once per
+// session; a failed or invalid read falls back without retrying every SMS.
+// Ported from dev-legacy bac5cb1/e08fca5/6fc9a4b.
 func (session *Session) smsTarget(ctx context.Context, smsc string) (string, error) {
 	fallback := "tel:" + normalizeE164(smsc)
 	if err := ctx.Err(); err != nil {
@@ -23,17 +31,86 @@ func (session *Session) smsTarget(ctx context.Context, smsc string) (string, err
 	if !ok {
 		return fallback, nil
 	}
-	psi, err := reader.ReadSMSCenterPSI(ctx, session.request.DeviceID)
-	if ctx.Err() != nil {
-		return "", ctx.Err()
+	session.smsPSIMu.Lock()
+	defer session.smsPSIMu.Unlock()
+	if !session.smsPSIRead {
+		psi, err := reader.ReadSMSCenterPSI(ctx, session.request.DeviceID)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
+		session.smsPSIRead = true
+		session.smsPSINotProvisioned = errors.Is(err, vowifi.ErrSMSCenterPSINotProvisioned)
+		valid := err == nil && validSMSPSI(psi)
+		session.smsPSIError = err
+		if err == nil && !valid {
+			session.smsPSIError = errors.New("ims: EF_PSISMSC is empty or contains an invalid URI")
+		}
+		session.smsPSI = ""
+		if valid {
+			session.smsPSI = psi
+		}
+		if logger := session.imsLogger(); logger != nil {
+			attrs := []any{
+				"category", "vowifi", "event", "ims_sms_psi",
+				"device_id", session.request.DeviceID,
+				"psi_present", valid,
+			}
+			if valid {
+				attrs = append(attrs, "psi_form", sipURIForm(psi))
+			} else if session.smsPSINotProvisioned {
+				attrs = append(attrs, "psi_status", "not_provisioned", "reason", "sim_service_not_available")
+			} else if session.smsPSIError != nil {
+				// The read error may quote card data; log only that it failed.
+				attrs = append(attrs, "psi_status", "unavailable")
+			}
+			logger.Info("IMS SMS service centre PSI resolved", attrs...)
+		}
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if session.smsPSI != "" {
+		return session.smsPSI, nil
+	}
+	return fallback, nil
+}
+
+// smsMemoryTarget sends RP-SMMA only over a usable EF_PSISMSC route. A failed,
+// unsupported, invalid or rejected PSI does not use RP-DATA's numeric fallback.
+func (session *Session) smsMemoryTarget(ctx context.Context, smsc string) (string, error) {
+	if _, err := session.smsTarget(ctx, smsc); err != nil {
 		return "", err
 	}
-	if err != nil || !validSMSPSI(psi) {
-		return fallback, nil
+	session.smsPSIMu.Lock()
+	defer session.smsPSIMu.Unlock()
+	if session.smsPSINotProvisioned {
+		return "", vowifi.ErrSMSCenterPSINotProvisioned
 	}
-	return psi, nil
+	if session.smsPSI != "" {
+		return session.smsPSI, nil
+	}
+	if session.smsPSIError != nil {
+		return "", fmt.Errorf("%w: %w", vowifi.ErrSMSMemoryPSIUnavailable, session.smsPSIError)
+	}
+	return "", fmt.Errorf("%w: PSI reader unavailable", vowifi.ErrSMSMemoryPSIUnavailable)
+}
+
+// rejectSMSPSI stops routing by the card PSI after the network refused a
+// MESSAGE addressed to it; later submissions use the numeric tel URI.
+func (session *Session) rejectSMSPSI(response *sipResponse) {
+	session.smsPSIMu.Lock()
+	session.smsPSI = ""
+	session.smsPSIError = errors.New("ims: network rejected the EF_PSISMSC route")
+	session.smsPSIMu.Unlock()
+	if logger := session.imsLogger(); logger != nil {
+		status := 0
+		if response != nil {
+			status = response.StatusCode
+		}
+		logger.Warn("IMS SMS service centre PSI rejected; falling back to tel URI",
+			"category", "vowifi", "event", "ims_sms_psi_rejected",
+			"device_id", session.request.DeviceID, "sip_status", status)
+	}
 }
 
 // validSMSPSI accepts a conservative bare SIP/SIPS/TEL routing URI. Unlike the
