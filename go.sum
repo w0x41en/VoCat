@@ -1,3 +1,7 @@
+github.com/VoiceBlender/goamr-nb v1.0.0 h1:DxtRZHssxKhM2PfacSYO1L7JVzrggwfmqIaU+jgxk2E=
+github.com/VoiceBlender/goamr-nb v1.0.0/go.mod h1:Eb6MpLAXDAC2TvwdEzNL6rXfcNmIJll8NBUjoAqpRaY=
+github.com/VoiceBlender/goamr-wb v1.1.1 h1:wnJefp4APio7FOavNaIhxY4zq8Tb56Cwl74Ilnn4YV8=
+github.com/VoiceBlender/goamr-wb v1.1.1/go.mod h1:0WslyibUmJYuCGw1RU/RlJXK7Z9cIIuOE3RdFPOryXw=
 github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/coreos/go-oidc/v3 v3.21.0 h1:wZo4Q9Pum8dYEj0eMUPrqR+kvuGkeUplbLpNCkBqoWM=
