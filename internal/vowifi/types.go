@@ -58,9 +58,10 @@ var (
 	// ErrSMSCenterPSINotProvisioned means EF_UST lacks service 12 or 91, so the
 	// card provisions no SM-SC PSI (TS 31.102 4.5.9).
 	ErrSMSCenterPSINotProvisioned = errors.New("vowifi: SIM does not provision an SM-SC PSI")
-	// ErrSMSMemoryPSIUnavailable means an RP-SMMA was skipped because no usable
-	// EF_PSISMSC route exists; ordinary submissions still use the numeric SMSC.
-	ErrSMSMemoryPSIUnavailable   = errors.New("vowifi: SMS memory notice requires a usable EF_PSISMSC route")
+	// ErrSMSMemoryNoticeRefused means the network answered an RP-SMMA with a SIP
+	// error or an RP-ERROR. Some cores (Lebara 234-87) refuse it in every form;
+	// it is expected there and does not affect ordinary SMS.
+	ErrSMSMemoryNoticeRefused    = errors.New("vowifi: network refused the SMS memory notice")
 	ErrUSSINotReady              = errors.New("vowifi: USSI over IMS is not ready")
 	ErrUSSISessionNotFound       = errors.New("vowifi: USSI session not found or already closed")
 	ErrEAPAuthenticationRejected = errors.New("vowifi: EAP-AKA authentication rejected")

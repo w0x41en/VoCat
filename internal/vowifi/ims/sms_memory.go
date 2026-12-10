@@ -12,7 +12,8 @@ import (
 // it into Ready-for-SM, which clears the HLR/HSS not-reachable flag and alerts
 // every service centre holding messages for the subscriber. Some cores (e.g.
 // Vodafone UK 234-15) never raise that alert on registration alone. Ported
-// from dev-legacy 2c4696c/6fc9a4b: it is sent only over a usable PSI route.
+// from dev-legacy 2c4696c. Without a usable card PSI it goes to the numeric
+// service centre, as on 2026-10-08, rather than being skipped.
 func (session *Session) NotifySMSMemoryAvailable(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -30,7 +31,7 @@ func (session *Session) NotifySMSMemoryAvailable(ctx context.Context) error {
 	if _, err := encodeRPAddress(smsc); err != nil {
 		return err
 	}
-	target, err := session.smsMemoryTarget(ctx, smsc)
+	target, source, err := session.smsMemoryTarget(ctx, smsc)
 	if err != nil {
 		return err
 	}
@@ -44,11 +45,21 @@ func (session *Session) NotifySMSMemoryAvailable(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if response == nil || response.StatusCode < 200 || response.StatusCode >= 300 {
+	status := 0
+	if response != nil {
+		status = response.StatusCode
+	}
+	if logger := session.imsLogger(); logger != nil {
+		logger.Info("IMS SMS memory-available notice attempt",
+			"category", "sms", "event", "ims_sms_memory_notice_attempt",
+			"device_id", session.request.DeviceID,
+			"target", target, "target_source", source, "sip_status", status)
+	}
+	if status < 200 || status >= 300 {
 		if response == nil {
-			return fmt.Errorf("%w: missing SIP response", ErrSMSRejected)
+			return fmt.Errorf("%w: %w: missing SIP response", vowifi.ErrSMSMemoryNoticeRefused, ErrSMSRejected)
 		}
-		return fmt.Errorf("%w: SIP %d", ErrSMSRejected, response.StatusCode)
+		return fmt.Errorf("%w: %w: SIP %d (%s)", vowifi.ErrSMSMemoryNoticeRefused, ErrSMSRejected, status, source)
 	}
 	session.bindSMSSubmitCallID(transaction, response.value("Call-ID"))
 	report, err := session.waitSMSSubmitReport(ctx, transaction)
@@ -56,7 +67,7 @@ func (session *Session) NotifySMSMemoryAvailable(ctx context.Context) error {
 		return err
 	}
 	if report.messageType == 5 {
-		return fmt.Errorf("%w: RP-ERROR cause %d", ErrSMSRejected, report.cause)
+		return fmt.Errorf("%w: %w: RP-ERROR cause %d (%s)", vowifi.ErrSMSMemoryNoticeRefused, ErrSMSRejected, report.cause, source)
 	}
 	return nil
 }

@@ -3,7 +3,6 @@ package ims
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/url"
 	"strings"
@@ -75,24 +74,22 @@ func (session *Session) smsTarget(ctx context.Context, smsc string) (string, err
 	return fallback, nil
 }
 
-// smsMemoryTarget sends RP-SMMA only over a usable EF_PSISMSC route. A failed,
-// unsupported, invalid or rejected PSI does not use RP-DATA's numeric fallback.
-func (session *Session) smsMemoryTarget(ctx context.Context, smsc string) (string, error) {
-	if _, err := session.smsTarget(ctx, smsc); err != nil {
-		return "", err
+// smsMemoryTarget returns the RP-SMMA Request-URI and where it came from. It
+// follows RP-DATA: the card's PSI when usable, else the numeric service centre
+// as a tel URI. TS 24.341 names no numeric route for RP-SMMA, but Vodafone UK
+// (234-15) RP-ACKs it (2026-10-08) and its cards provision no EF_PSISMSC; a
+// network that refuses it only costs one rejected MESSAGE per registration.
+func (session *Session) smsMemoryTarget(ctx context.Context, smsc string) (string, string, error) {
+	target, err := session.smsTarget(ctx, smsc)
+	if err != nil {
+		return "", "", err
 	}
 	session.smsPSIMu.Lock()
 	defer session.smsPSIMu.Unlock()
-	if session.smsPSINotProvisioned {
-		return "", vowifi.ErrSMSCenterPSINotProvisioned
+	if session.smsPSI != "" && target == session.smsPSI {
+		return target, "sim_psi", nil
 	}
-	if session.smsPSI != "" {
-		return session.smsPSI, nil
-	}
-	if session.smsPSIError != nil {
-		return "", fmt.Errorf("%w: %w", vowifi.ErrSMSMemoryPSIUnavailable, session.smsPSIError)
-	}
-	return "", fmt.Errorf("%w: PSI reader unavailable", vowifi.ErrSMSMemoryPSIUnavailable)
+	return target, "service_centre_number", nil
 }
 
 // rejectSMSPSI stops routing by the card PSI after the network refused a

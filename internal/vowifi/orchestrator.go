@@ -444,16 +444,11 @@ func (orchestrator *Orchestrator) announceSMSMemoryAvailable(runtimeContext cont
 			return
 		}
 		switch {
-		case errors.Is(err, ErrSMSCenterPSINotProvisioned):
-			logger.Info("VoWiFi SMS memory-available notice skipped: SIM has no provisioned PSI route",
+		case errors.Is(err, ErrSMSMemoryNoticeRefused):
+			logger.Info("VoWiFi SMS memory-available notice not accepted by the network",
 				"category", "sms", "event", "ims_sms_memory_available",
-				"device_id", deviceID, "outcome", "skipped",
-				"reason", "sim_psi_not_provisioned")
-		case errors.Is(err, ErrSMSMemoryPSIUnavailable):
-			logger.Info("VoWiFi SMS memory-available notice skipped: no usable PSI route",
-				"category", "sms", "event", "ims_sms_memory_available",
-				"device_id", deviceID, "outcome", "skipped",
-				"reason", "sim_psi_unavailable", "error", err.Error())
+				"device_id", deviceID, "outcome", "refused",
+				"error", err.Error())
 		case err != nil:
 			logger.Warn("VoWiFi SMS memory-available notice failed",
 				"category", "sms", "event", "ims_sms_memory_available",
