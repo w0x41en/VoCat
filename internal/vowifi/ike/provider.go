@@ -912,7 +912,10 @@ func rejectFatalNotifications(payloads []payload) error {
 			)
 		}
 		if kind < 16384 {
-			return fmt.Errorf("ike: responder reported fatal notification %d", kind)
+			return fmt.Errorf(
+				"ike: responder reported fatal notification %d (%s): protocol_id=%d spi=%x data=%x",
+				kind, ikeNotifyName(kind), notifyProtocolID(item), notifySPI(item), data,
+			)
 		}
 	}
 	return nil
