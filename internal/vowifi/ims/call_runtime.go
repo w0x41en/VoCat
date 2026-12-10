@@ -184,6 +184,7 @@ func (session *Session) DialCall(ctx context.Context, number string) (vowifi.Cal
 			"target_scheme", strings.ToLower(strings.TrimSuffix(strings.SplitN(target, ":", 2)[0], ":")),
 		)
 	}
+	session.logSIPBytes("ims_sip_sent", "outbound", request)
 	session.writeMu.Lock()
 	_, err = session.conn.Write(request)
 	session.writeMu.Unlock()
@@ -567,6 +568,7 @@ func (session *Session) handleCallRequest(request *sipRequest, respond func([]by
 
 func (session *Session) sendACK(call *imsCall) error {
 	request := session.buildDialogRequest(call, "ACK", call.cseq)
+	session.logSIPBytes("ims_sip_sent", "outbound", request)
 	session.writeMu.Lock()
 	_, err := session.conn.Write(request)
 	session.writeMu.Unlock()
@@ -615,8 +617,10 @@ func (session *Session) sendRejectedInviteACK(call *imsCall, response *sipRespon
 		"User-Agent: "+session.imsUserAgent(),
 		"Content-Length: 0", "", "",
 	)
+	ack := []byte(strings.Join(lines, "\r\n"))
+	session.logSIPBytes("ims_sip_sent", "outbound", ack)
 	session.writeMu.Lock()
-	_, err := session.conn.Write([]byte(strings.Join(lines, "\r\n")))
+	_, err := session.conn.Write(ack)
 	session.writeMu.Unlock()
 	return err
 }
@@ -778,6 +782,7 @@ func (session *Session) sendDialogRequest(ctx context.Context, call *imsCall, me
 	}
 	request := session.buildDialogRequest(call, method, cseq)
 	if method == "ACK" {
+		session.logSIPBytes("ims_sip_sent", "outbound", request)
 		session.writeMu.Lock()
 		_, err := session.conn.Write(request)
 		session.writeMu.Unlock()

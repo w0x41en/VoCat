@@ -259,6 +259,19 @@ func (session *Session) validProtectedTCPSource(address net.Addr) bool {
 }
 
 func (session *Session) dispatchPacket(packet sipPacket, respond func([]byte) error) {
+	if packet.Request != nil {
+		session.logSIPRequest("ims_sip_received", "inbound", packet.Request)
+	}
+	if packet.Response != nil {
+		session.logSIPResponse("ims_sip_received", "inbound", packet.Response)
+	}
+	if respond != nil {
+		send := respond
+		respond = func(response []byte) error {
+			session.logSIPBytes("ims_sip_sent", "outbound", response)
+			return send(response)
+		}
+	}
 	if packet.Response != nil {
 		response := packet.Response
 		cseq, method, err := cseqNumber(response.value("CSeq"))
@@ -317,7 +330,9 @@ func (session *Session) exchangeRuntime(
 		_, err := session.conn.Write(request)
 		return err
 	}
+	session.logSIPBytes("ims_sip_sent", "outbound", request)
 	if err := writeRequest(); err != nil {
+		session.logSIPError("ims_sip_send_failed", err, "method", key.method)
 		return nil, fmt.Errorf("ims: send SIP %s: %w", key.method, err)
 	}
 	timer := time.NewTimer(session.provider.config.TransactionTimeout)

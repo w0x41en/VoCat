@@ -599,8 +599,10 @@ func (session *Session) sendUSSIACK(dialog *ussiDialog) error {
 		"User-Agent: "+session.imsUserAgent(),
 		"Content-Length: 0", "", "",
 	)
+	ack := []byte(strings.Join(lines, "\r\n"))
+	session.logSIPBytes("ims_sip_sent", "outbound", ack)
 	session.writeMu.Lock()
-	_, err := session.conn.Write([]byte(strings.Join(lines, "\r\n")))
+	_, err := session.conn.Write(ack)
 	session.writeMu.Unlock()
 	return err
 }
@@ -640,8 +642,10 @@ func (session *Session) sendRejectedUSSIInviteACK(dialog *ussiDialog, response *
 		"User-Agent: "+session.imsUserAgent(),
 		"Content-Length: 0", "", "",
 	)
+	ack := []byte(strings.Join(lines, "\r\n"))
+	session.logSIPBytes("ims_sip_sent", "outbound", ack)
 	session.writeMu.Lock()
-	_, err := session.conn.Write([]byte(strings.Join(lines, "\r\n")))
+	_, err := session.conn.Write(ack)
 	session.writeMu.Unlock()
 	return err
 }

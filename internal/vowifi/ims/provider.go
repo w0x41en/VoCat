@@ -749,15 +749,15 @@ func newSessionWithContext(
 	}
 	refreshContext, refreshCancel := context.WithCancel(context.Background())
 	session := &Session{
-		provider:           provider,
-		securityMode:       securityMode,
-		request:            request,
-		identity:           identity,
-		endpoint:           endpoint,
-		initialEndpoint:    endpoint,
-		transport:          transport,
-		mtuCompatibility:   tunnel.MTUCompatibility,
-		conn:               connection,
+		provider:         provider,
+		securityMode:     securityMode,
+		request:          request,
+		identity:         identity,
+		endpoint:         endpoint,
+		initialEndpoint:  endpoint,
+		transport:        transport,
+		mtuCompatibility: tunnel.MTUCompatibility,
+		conn:             connection,
 		// Keep Call-ID a bare token: an IPv6 address after "@" is not valid
 		// in RFC 3261 Call-ID grammar (Lebara answers it with a bare 403) and
 		// needlessly exposes the tunnel address.
@@ -991,6 +991,9 @@ func (session *Session) register(ctx context.Context, expires int) (*sipResponse
 			if len(request) >= budget {
 				return nil, fmt.Errorf("%w: %d-byte request, UDP budget %d bytes", errRegisterRequiresTCP, len(request), budget)
 			}
+		}
+		if session.securityOffered() {
+			session.logSecurityOffer(cseq, expires, session.securityProposal)
 		}
 		response, err := session.exchange(ctx, request, cseq)
 		if err != nil {
@@ -1487,6 +1490,7 @@ func (session *Session) exchange(ctx context.Context, request []byte, cseq uint3
 		}
 	})
 	defer stopCancellation()
+	session.logSIPBytes("ims_sip_sent", "outbound", request)
 	if _, err := session.conn.Write(request); err != nil {
 		return nil, fmt.Errorf("ims: send SIP REGISTER: %w", err)
 	}
@@ -1554,6 +1558,7 @@ func (session *Session) exchange(ctx context.Context, request []byte, cseq uint3
 		if err != nil || responseCSeq != cseq || method != "REGISTER" {
 			continue
 		}
+		session.logSIPResponse("ims_sip_received", "inbound", response)
 		if response.StatusCode >= 100 && response.StatusCode < 200 {
 			retransmitInterval = 0
 			if err := setReadDeadline(transactionDeadline); err != nil {

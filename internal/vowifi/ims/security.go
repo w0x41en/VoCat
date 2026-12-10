@@ -883,6 +883,7 @@ func (session *Session) activateIPSec(
 	if handle == nil {
 		return fmt.Errorf("%w: installer returned no handle", ErrIPSecInstall)
 	}
+	session.logIPSecInstalled("register", config)
 
 	remoteAddress := net.JoinHostPort(remoteIP.String(), strconv.Itoa(selected.portServer))
 	_ = session.conn.Close()
