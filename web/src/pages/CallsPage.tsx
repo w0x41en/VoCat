@@ -20,6 +20,7 @@ import {
   getCalls,
   hangupCall,
   listCallDevices,
+  sendDtmf,
   type VoWiFiCall,
 } from "../components/calls/callApi";
 
@@ -53,6 +54,8 @@ export default function CallsPage() {
   const [micEnabled, setMicEnabled] = useState(false);
   const [speakerEnabled, setSpeakerEnabled] = useState(true);
   const [error, setError] = useState("");
+  const [dtmfSent, setDtmfSent] = useState("");
+  const dtmfQueueRef = useRef<Promise<unknown>>(Promise.resolve());
   const wsRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -69,6 +72,8 @@ export default function CallsPage() {
     [calls],
   );
   const isReady = !!selectedDevice?.vowifiActive && !!selectedDevice.vowifiRuntime?.imsReady;
+
+  useEffect(() => { setDtmfSent(""); }, [activeCall?.id]);
 
   useEffect(() => {
     speakerEnabledRef.current = speakerEnabled;
@@ -205,7 +210,20 @@ export default function CallsPage() {
     finally { setDialing(false); }
   }
 
-  function appendKey(key: string) { setNumber((value) => `${value}${key}`.slice(0, 32)); }
+  // During an active call the keypad sends RFC 4733 DTMF instead of editing
+  // the number, e.g. for IVR menus.
+  function appendKey(key: string) {
+    if (deviceId && activeCall?.state === "active") {
+      setDtmfSent((value) => `${value}${key}`.slice(-16));
+      const callId = activeCall.id;
+      // Queue the key presses so they reach the call in the order pressed.
+      dtmfQueueRef.current = dtmfQueueRef.current
+        .then(() => sendDtmf(deviceId, callId, key))
+        .catch((err) => message.error(apiMessage(err)));
+      return;
+    }
+    setNumber((value) => `${value}${key}`.slice(0, 32));
+  }
 
   if (loading) return <div className="flex h-full items-center justify-center"><Spinner /></div>;
 
@@ -227,7 +245,7 @@ export default function CallsPage() {
           </div>
           <div className="grid gap-6 p-5 md:grid-cols-[220px_minmax(0,1fr)]">
             <div className="order-2 md:order-1">
-              <div className="mb-3 text-xs font-semibold uppercase tracking-wider text-gray-400">{t("拨号盘")}</div>
+              <div className="mb-3 flex items-baseline justify-between gap-2 text-xs font-semibold uppercase tracking-wider text-gray-400"><span>{activeCall?.state === "active" ? t("按键（DTMF）") : t("拨号盘")}</span>{activeCall?.state === "active" && dtmfSent && <span className="truncate font-mono normal-case tracking-normal text-gray-500">{dtmfSent}</span>}</div>
               <div className="grid grid-cols-3 gap-2">
                 {KEYS.map((key) => <button key={key} type="button" onClick={() => appendKey(key)} className="flex h-12 items-center justify-center rounded-xl border border-gray-200 bg-white text-lg font-semibold text-gray-700 transition hover:border-sky-400 hover:bg-sky-50 dark:border-white/10 dark:bg-white/5 dark:text-gray-100 dark:hover:bg-sky-400/10">{key}</button>)}
               </div>

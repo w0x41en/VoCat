@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -11,6 +13,7 @@ import (
 	"vocat/internal/modem"
 	"vocat/internal/store"
 	"vocat/internal/vowifi"
+	"vocat/internal/vowifi/ims"
 )
 
 const maxCallDuration = 10 * time.Minute
@@ -307,4 +310,135 @@ func parseCLCC(response modem.Response) []map[string]any {
 		result = append(result, call)
 	}
 	return result
+}
+
+func validDTMFDigits(value string) bool {
+	if value == "" || len(value) > 32 {
+		return false
+	}
+	for _, digit := range value {
+		if !(digit >= '0' && digit <= '9' || digit == '*' || digit == '#' || digit >= 'A' && digit <= 'D') {
+			return false
+		}
+	}
+	return true
+}
+
+// handleCallDTMF sends RFC 4733 key presses on the active VoWiFi call.
+func (s *Server) handleCallDTMF(w http.ResponseWriter, r *http.Request, config store.Device) bool {
+	if !requireMethod(w, r, http.MethodPost) {
+		return true
+	}
+	var request struct {
+		CallID string `json:"call_id"`
+		Digits string `json:"digits"`
+	}
+	if err := s.decodeJSON(w, r, &request); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return true
+	}
+	digits := strings.ToUpper(strings.TrimSpace(request.Digits))
+	if !validDTMFDigits(digits) {
+		writeError(w, http.StatusBadRequest, "invalid_dtmf", "digits must hold 1 to 32 DTMF characters (0-9, *, #, A-D)")
+		return true
+	}
+	if s.callTransport(config.ID) != "vowifi" {
+		writeError(w, http.StatusNotImplemented, "vowifi_dtmf_unavailable", "DTMF is only available on an active VoWiFi IMS call")
+		return true
+	}
+	callController, ok := s.vowifi.(VoWiFiCallController)
+	dtmfController, dtmfOK := s.vowifi.(VoWiFiCallDTMFController)
+	if !ok || !dtmfOK {
+		writeError(w, http.StatusNotImplemented, "vowifi_dtmf_unavailable", "the active VoWiFi IMS session does not support DTMF")
+		return true
+	}
+	callID, err := resolveVoWiFiCallID(callController, config.ID, strings.TrimSpace(request.CallID), "active")
+	if err != nil {
+		writeError(w, http.StatusConflict, "vowifi_call_failed", err.Error())
+		return true
+	}
+	if err := dtmfController.SendDTMF(r.Context(), config.ID, callID, digits); err != nil {
+		switch {
+		case errors.Is(err, ims.ErrCallNotFound):
+			writeError(w, http.StatusNotFound, "vowifi_call_not_found", err.Error())
+		case errors.Is(err, ims.ErrCallState), errors.Is(err, ims.ErrDTMFUnsupported):
+			writeError(w, http.StatusConflict, "vowifi_dtmf_unavailable", err.Error())
+		default:
+			writeError(w, http.StatusBadGateway, "vowifi_dtmf_failed", err.Error())
+		}
+		return true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+		"accepted": true, "call_id": callID, "digits": digits, "transport": "vowifi",
+	}})
+	return true
+}
+
+// handleCallEvents streams the device's call list as server-sent events: one
+// "calls" event at once and another whenever the list changes, plus a comment
+// heartbeat. Each write gets its own deadline, cleared after the flush, so a
+// stalled client cannot pin the handler and an idle stream stays open.
+func (s *Server) handleCallEvents(w http.ResponseWriter, r *http.Request, config store.Device) bool {
+	if !requireMethod(w, r, http.MethodGet) {
+		return true
+	}
+	const writeTimeout = 10 * time.Second
+	controller := http.NewResponseController(w)
+	_ = controller.SetWriteDeadline(time.Time{})
+	write := func(chunks ...[]byte) error {
+		_ = controller.SetWriteDeadline(time.Now().Add(writeTimeout))
+		defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+		for _, chunk := range chunks {
+			if _, err := w.Write(chunk); err != nil {
+				return err
+			}
+		}
+		return controller.Flush()
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	snapshot := func() []byte {
+		transport := s.callTransport(config.ID)
+		calls := []vowifi.Call{}
+		if transport == "vowifi" {
+			if controller, ok := s.vowifi.(VoWiFiCallController); ok {
+				if list, err := controller.Calls(config.ID); err == nil && list != nil {
+					calls = list
+				}
+			}
+		}
+		encoded, _ := json.Marshal(map[string]any{"device_id": config.ID, "transport": transport, "calls": calls})
+		return encoded
+	}
+	send := func(payload []byte) error {
+		return write([]byte("event: calls\ndata: "), payload, []byte("\n\n"))
+	}
+	last := snapshot()
+	if send(last) != nil {
+		return true
+	}
+	poll := time.NewTicker(250 * time.Millisecond)
+	defer poll.Stop()
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return true
+		case <-heartbeat.C:
+			if write([]byte(": keepalive\n\n")) != nil {
+				return true
+			}
+		case <-poll.C:
+			if current := snapshot(); !bytes.Equal(current, last) {
+				last = current
+				if send(current) != nil {
+					return true
+				}
+			}
+		}
+	}
 }

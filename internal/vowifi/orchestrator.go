@@ -679,6 +679,23 @@ func (orchestrator *Orchestrator) CallMedia(ctx context.Context, id string) (Cal
 	return controller.CallMedia(ctx, id)
 }
 
+// SendDTMF does not take the operation lock: a digit string can take seconds,
+// and a hang-up, which does take it, must not wait behind it.
+func (orchestrator *Orchestrator) SendDTMF(ctx context.Context, id, digits string) error {
+	orchestrator.mu.Lock()
+	resources := orchestrator.resources
+	ready := orchestrator.state.IMSReady
+	orchestrator.mu.Unlock()
+	if resources == nil || resources.ims == nil || !ready {
+		return ErrNotRunning
+	}
+	controller, ok := resources.ims.(CallDTMFController)
+	if !ok {
+		return ErrNotRunning
+	}
+	return controller.SendDTMF(ctx, id, digits)
+}
+
 func (orchestrator *Orchestrator) callAction(
 	ctx context.Context,
 	action func(CallController) (Call, error),

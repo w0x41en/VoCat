@@ -47,6 +47,10 @@ export function hangupCall(deviceId: string, callId?: string): Promise<unknown> 
   return api(`/devices/${qs(deviceId)}/calls/hangup`, { method: "POST", body: { callId } });
 }
 
+export function sendDtmf(deviceId: string, callId: string, digits: string): Promise<unknown> {
+  return api(`/devices/${qs(deviceId)}/calls/dtmf`, { method: "POST", body: { callId, digits } });
+}
+
 export function callMediaUrl(deviceId: string, callId: string) {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${protocol}//${window.location.host}/api/devices/${qs(deviceId)}/calls/media?call_id=${qs(callId)}`;

@@ -18,6 +18,16 @@ var (
 	ErrCallState    = errors.New("ims: call is not in the required state")
 
 	errNoPRACKAnswer = errors.New("ims: PRACK omitted the SDP answer to the reliable provisional offer")
+
+	// ErrDTMFUnsupported means the peer's SDP did not negotiate RFC 4733
+	// telephone-event, so key presses cannot be sent in band.
+	ErrDTMFUnsupported = errors.New("ims: the call did not negotiate telephone-event DTMF")
+)
+
+const (
+	dtmfToneDuration = 160 * time.Millisecond
+	dtmfToneGap      = 60 * time.Millisecond
+	maxDTMFDigits    = 32
 )
 
 const terminalCallRetention = 30 * time.Second
@@ -1030,6 +1040,52 @@ func (session *Session) CallMedia(_ context.Context, id string) (vowifi.CallMedi
 	return call.media, nil
 }
 
+// SendDTMF sends digits as RFC 4733 telephone-events on an active call, one
+// 160 ms event per digit with a 60 ms gap.
+func (session *Session) SendDTMF(ctx context.Context, id, digits string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	digits = strings.ToUpper(strings.TrimSpace(digits))
+	if digits == "" || len(digits) > maxDTMFDigits {
+		return fmt.Errorf("ims: DTMF needs 1 to %d digits", maxDTMFDigits)
+	}
+	for index := 0; index < len(digits); index++ {
+		if _, ok := dtmfEventCode(digits[index]); !ok {
+			return fmt.Errorf("ims: unsupported DTMF digit %q", digits[index])
+		}
+	}
+	session.callMu.Lock()
+	call := session.calls[strings.TrimSpace(id)]
+	if call == nil {
+		session.callMu.Unlock()
+		return ErrCallNotFound
+	}
+	if call.public.State != "active" || call.media == nil || !call.media.ready() {
+		session.callMu.Unlock()
+		return ErrCallState
+	}
+	media := call.media
+	session.callMu.Unlock()
+	media.mu.RLock()
+	negotiated := media.telephoneEvent
+	media.mu.RUnlock()
+	if !negotiated {
+		return ErrDTMFUnsupported
+	}
+	for index := 0; index < len(digits); index++ {
+		if index > 0 {
+			if err := waitMediaInterval(ctx, media.closed, dtmfToneGap); err != nil {
+				return err
+			}
+		}
+		if err := media.SendDTMFContext(ctx, digits[index], dtmfToneDuration); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (session *Session) finishCall(id, state string, code int, reason string) {
 	now := time.Now().UTC()
 	var media *rtpMedia
@@ -1200,3 +1256,4 @@ func reverseStrings(values []string) []string {
 
 var _ vowifi.CallController = (*Session)(nil)
 var _ vowifi.CallMediaController = (*Session)(nil)
+var _ vowifi.CallDTMFController = (*Session)(nil)
