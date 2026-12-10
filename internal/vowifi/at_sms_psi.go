@@ -51,9 +51,39 @@ func ReadSMSCenterPSIOverCRSM(
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	response, err := execute(ctx, deviceID, `AT+CRSM=178,28645,1,4,0,,"3F007F10"`)
+	// MF/DF_TELECOM is the TS 31.102 location; the others are aliases some
+	// card/firmware combinations expose the same file under (dev-legacy
+	// 631d5f4). Card-side refusals fall through; transport errors stop.
+	var failures []error
+	for _, path := range smsCenterPSIPaths {
+		uri, err := readSMSCenterPSIRecordAt(ctx, deviceID, path, execute)
+		if err == nil {
+			return uri, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		failures = append(failures, fmt.Errorf("path %s: %w", path, err))
+		if errors.Is(err, errPSITransport) {
+			break
+		}
+	}
+	return "", errors.Join(failures...)
+}
+
+var smsCenterPSIPaths = []string{"3F007F10", "3F007FFF", "7F20"}
+
+var errPSITransport = errors.New("vocat: SMS center PSI read failed")
+
+func readSMSCenterPSIRecordAt(
+	ctx context.Context,
+	deviceID string,
+	path string,
+	execute func(context.Context, string, string) (modem.Response, error),
+) (string, error) {
+	response, err := execute(ctx, deviceID, `AT+CRSM=178,28645,1,4,0,,"`+path+`"`)
 	if err != nil {
-		return "", fmt.Errorf("vocat: read SMS center PSI: %w", err)
+		return "", fmt.Errorf("%w: %w", errPSITransport, err)
 	}
 	if strings.TrimSpace(response.Final) != "OK" {
 		return "", errors.New("vocat: SMS center PSI read did not finish OK")
