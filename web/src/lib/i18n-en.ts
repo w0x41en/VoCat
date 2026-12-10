@@ -5,6 +5,14 @@
  * 富文本片段（嵌套链接/代码块的说明框）不走字典，在组件里按语言分支渲染。
  */
 export const EN_DICT: Record<string, string> = {
+  "不是通过 VoCat 下载的 Profile；卡本身不报告单个 Profile 的大小": "Not downloaded through VoCat; the card does not report per-profile size",
+  "大小未知": "Size unknown",
+  "安装时卡上剩余空间的减少量": "Drop in the card's free space during install",
+  "大小 {s}": "Size {s}",
+  "安装时读不到卡上剩余空间，这是加密数据包的大小，实际占用会更小": "Free space was unreadable during install; this is the encrypted package size, the real usage is smaller",
+  "大小约 {s}": "Size ~{s}",
+  "刚刚释放约 {s}": "Just freed ~{s}",
+  "刚刚占用约 {s}": "Just used ~{s}",
   "通知记录": "Notification records",
   "所有通知都会保存在本地，已送达的也可以再次发送": "Every notification is kept locally; delivered ones can be sent again",
   "导出": "Export",

@@ -27,8 +27,12 @@ type EsimProgress struct {
 // EsimDownloadResult reports a completed install.
 type EsimDownloadResult struct {
 	ICCID      string
-	SpaceDelta int64 // bytes consumed (positive)
-	Warning    string
+	EID        string // empty when the card would not report it
+	SpaceDelta int64  // bytes consumed (positive)
+	// SpaceMeasured is false when free NVRAM was unreadable and SpaceDelta is
+	// the encrypted package size instead.
+	SpaceMeasured bool
+	Warning       string
 }
 
 // ESIMDownloadProfile downloads and installs one eSIM profile (SGP.22 §3):
@@ -160,13 +164,27 @@ func (manager *Manager) ESIMDownloadProfile(ctx context.Context, id string, para
 		}
 	}
 	spaceDelta := freeBefore - freeAfter
-	if spaceDelta <= 0 {
+	spaceMeasured := spaceDelta > 0
+	if !spaceMeasured {
 		spaceDelta = len(bpp) // fall back to the package size when NVRAM unreadable
+	}
+	eid := ""
+	if channel.journal != nil {
+		eid = channel.journal.eid
+	}
+	if eid == "" {
+		eid, _ = channel.getEID(ctx)
 	}
 
 	// The HTTP layer owns the final "done" event (it attaches space_delta/warning).
 	finished = true
-	return &EsimDownloadResult{ICCID: iccid, SpaceDelta: int64(spaceDelta), Warning: warning}, nil
+	return &EsimDownloadResult{
+		ICCID:         iccid,
+		EID:           eid,
+		SpaceDelta:    int64(spaceDelta),
+		SpaceMeasured: spaceMeasured,
+		Warning:       warning,
+	}, nil
 }
 
 // ESIMDownloadErrorCode maps a download failure to a stable SPA error code.

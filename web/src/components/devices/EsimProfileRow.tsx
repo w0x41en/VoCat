@@ -1,8 +1,21 @@
-import { cx } from "../../lib/utils";
+import { cx, formatBytes } from "../../lib/utils";
 import { Button, Input, Tag } from "../ui";
 import { EsimCardPolicyInline } from "./EsimCardPolicyInline";
 import type { EsimProfileItem } from "./types";
-import { useI18n } from "../../lib/i18n";
+import { tf, useI18n } from "../../lib/i18n";
+
+function ProfileSize({ profile: p }: { profile: EsimProfileItem }) {
+  const { t } = useI18n();
+  if (!p.sizeBytes || p.sizeBytes <= 0) {
+    return <span title={t("不是通过 VoCat 下载的 Profile；卡本身不报告单个 Profile 的大小")}>{t("大小未知")}</span>;
+  }
+  const size = formatBytes(p.sizeBytes);
+  return p.sizeMeasured ? (
+    <span title={t("安装时卡上剩余空间的减少量")}>{tf("大小 {s}", { s: size })}</span>
+  ) : (
+    <span title={t("安装时读不到卡上剩余空间，这是加密数据包的大小，实际占用会更小")}>{tf("大小约 {s}", { s: size })}</span>
+  );
+}
 
 export interface EsimProfileRowProps {
   deviceId: string;
@@ -45,6 +58,7 @@ export function EsimProfileRow(props: EsimProfileRowProps) {
               <div className="ml-4 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-gray-500 transition-all dark:text-gray-400">
                 <span>{p.serviceProviderName}</span>
                 <span className={cx(!props.showSensitive && "select-none blur-sm")}>{p.iccid}</span>
+                <ProfileSize profile={p} />
               </div>
             </>
           ) : (

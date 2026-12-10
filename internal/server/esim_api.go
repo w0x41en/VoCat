@@ -238,7 +238,7 @@ func (s *Server) writeEsimOverview(w http.ResponseWriter, r *http.Request, physi
 		return
 	}
 	chipInfo := esimInventoryChipInfo(info)
-	groups := esimInventoryGroups(info)
+	groups := esimInventoryGroups(info, s.esimProfileSizes(r.Context()))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"data": map[string]any{
 			"chipInfo": chipInfo,
@@ -287,10 +287,10 @@ func esimInventoryChipInfo(entries []device.EsimInventoryEntry) map[string]any {
 	return result
 }
 
-func esimInventoryGroups(entries []device.EsimInventoryEntry) []map[string]any {
+func esimInventoryGroups(entries []device.EsimInventoryEntry, sizes map[string]store.ESIMProfileSize) []map[string]any {
 	groups := make([]map[string]any, 0, len(entries))
 	for _, entry := range entries {
-		groups = append(groups, esimGroups(entry.Info)...)
+		groups = append(groups, esimGroups(entry.Info, sizes)...)
 	}
 	return groups
 }
@@ -349,7 +349,7 @@ func (s *Server) writeEsimGroups(w http.ResponseWriter, r *http.Request, physica
 		writeJSON(w, http.StatusOK, map[string]any{"data": []any{}})
 		return
 	}
-	groups := esimInventoryGroups(info)
+	groups := esimInventoryGroups(info, s.esimProfileSizes(r.Context()))
 	writeJSON(w, http.StatusOK, map[string]any{"data": groups})
 }
 
@@ -383,17 +383,64 @@ func attachSingleEUICCIdentity(groups []map[string]any, chipInfo map[string]any)
 
 // esimGroups flattens the eUICC profile list into the SPA's per-eUICC groups
 // (the EC20 hosts a single eUICC, so this is normally one group).
-func esimGroups(info device.EsimInfo) []map[string]any {
+// esimProfileSizeKey matches a recorded install size to a listed profile.
+func esimProfileSizeKey(eid, iccid string) string {
+	return strings.ToUpper(strings.TrimSpace(eid)) + "/" + strings.TrimSpace(iccid)
+}
+
+// esimProfileSizes loads the sizes recorded when VoCat installed a profile. A
+// read failure only costs the size column, so it is logged and not returned.
+// Ported from dev-legacy d89b4bf.
+func (s *Server) esimProfileSizes(ctx context.Context) map[string]store.ESIMProfileSize {
+	if s.store == nil {
+		return nil
+	}
+	values, err := s.store.ESIMProfileSizes(ctx)
+	if err != nil {
+		s.logger.Warn("load eSIM profile sizes", "error", err)
+		return nil
+	}
+	sizes := make(map[string]store.ESIMProfileSize, len(values))
+	for _, value := range values {
+		sizes[esimProfileSizeKey(value.EID, value.ICCID)] = value
+	}
+	return sizes
+}
+
+// recordESIMProfileSize keeps the storage a just-installed profile took, since
+// the card itself never reports per-profile size.
+func (s *Server) recordESIMProfileSize(result *device.EsimDownloadResult) {
+	if s.store == nil || result == nil || result.EID == "" || result.ICCID == "" || result.SpaceDelta <= 0 {
+		return
+	}
+	err := s.store.SaveESIMProfileSize(context.Background(), store.ESIMProfileSize{
+		EID:      result.EID,
+		ICCID:    result.ICCID,
+		Bytes:    result.SpaceDelta,
+		Measured: result.SpaceMeasured,
+	})
+	if err != nil {
+		s.logger.Warn("record eSIM profile size", "iccid", result.ICCID, "error", err)
+	}
+}
+
+func esimGroups(info device.EsimInfo, sizes map[string]store.ESIMProfileSize) []map[string]any {
 	profiles := make([]map[string]any, 0, len(info.Profiles))
 	for _, p := range info.Profiles {
-		profiles = append(profiles, map[string]any{
+		profile := map[string]any{
 			"iccid":               p.ICCID,
 			"name":                firstNonEmpty(p.Nickname, p.Name),
 			"serviceProviderName": p.ServiceProvider,
 			"state":               p.State,
 			"stateText":           p.StateText,
 			"classText":           p.Class,
-		})
+		}
+		// No sizeBytes means the profile was not installed by VoCat: unknown.
+		if size, ok := sizes[esimProfileSizeKey(info.EID, p.ICCID)]; ok {
+			profile["sizeBytes"] = size.Bytes
+			profile["sizeMeasured"] = size.Measured
+		}
+		profiles = append(profiles, profile)
 	}
 	return []map[string]any{
 		{
@@ -783,6 +830,11 @@ func (s *Server) handleEsimDelete(w http.ResponseWriter, r *http.Request, physic
 		s.writeDeviceError(w, err)
 		return
 	}
+	if s.store != nil {
+		if err := s.store.DeleteESIMProfileSize(context.Background(), iccid); err != nil {
+			s.logger.Warn("forget deleted eSIM profile size", "iccid", iccid, "error", err)
+		}
+	}
 	data := map[string]any{
 		"status":     "deleted",
 		"iccid":      iccid,
@@ -840,6 +892,7 @@ func (s *Server) handleEsimDownload(w http.ResponseWriter, r *http.Request, phys
 		})
 		return
 	}
+	s.recordESIMProfileSize(result)
 	done := map[string]any{
 		"step":        "done",
 		"msg":         "Profile 下载完成",

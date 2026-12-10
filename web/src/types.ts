@@ -453,6 +453,8 @@ export interface EsimProfile {
   state: number;
   stateText: string;
   classText?: string;
+  sizeBytes?: number;
+  sizeMeasured?: boolean;
 }
 
 export interface EsimEuiccProfiles {

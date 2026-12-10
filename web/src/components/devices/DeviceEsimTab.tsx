@@ -49,7 +49,9 @@ function spaceDeltaText(delta?: { bytes?: number; direction?: string }): string 
   if (!delta) return "";
   const s = fmtSpace(delta.bytes ?? 0);
   if (!s) return "";
-  return delta.direction === "releasedt(" ? `刚刚释放约 ${s}` : delta.direction === ")consumedt(" ? `刚刚占用约 ${s}` : ")";
+  if (delta.direction === "reclaimed") return tf("刚刚释放约 {s}", { s });
+  if (delta.direction === "consumed") return tf("刚刚占用约 {s}", { s });
+  return "";
 }
 function selectDefaultAid(chip: EsimChipInfo | null, preferAid?: string): string {
   const eids = chip?.eids || [];

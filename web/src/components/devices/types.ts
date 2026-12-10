@@ -91,6 +91,10 @@ export interface EsimProfileItem {
   state?: number;
   stateText?: string;
   classText?: string;
+  /** eUICC storage taken at install; absent when VoCat did not install it. */
+  sizeBytes?: number;
+  /** false: free space was unreadable, sizeBytes is the encrypted package size. */
+  sizeMeasured?: boolean;
 }
 export interface EsimProfileGroup {
   eid?: string;
